@@ -14,11 +14,17 @@
 //!    referenced when it is dropped;
 //! 2. new tables, a table before the tables whose keys refer to it;
 //! 3. changes to existing tables;
-//! 4. foreign keys between new tables that refer to each other in a cycle;
-//! 5. tables only in the target, when [`CompareOptions::drop_missing`] asks for it.
+//! 4. foreign keys that existing tables gain, once every column and index they need is
+//!    in place, and keys between new tables that refer to each other in a cycle;
+//! 5. views, then tables only in the target, a table after the tables that refer to it,
+//!    when [`CompareOptions::drop_missing`] asks for it.
 //!
 //! What is compared but not scripted is said in notes: a changed primary key, view
-//! definitions, and anything between two different kinds of database.
+//! definitions, MySQL collations, generated columns and `ON UPDATE` clauses, and anything
+//! between two different kinds of database. Indexes compare by their columns, uniqueness
+//! and access method; in SQLite also by the statement that made them, so a partial or
+//! expression index there differs from a plain one. In the other databases a partial or
+//! expression index compares by its columns only.
 
 use std::collections::BTreeSet;
 
@@ -26,6 +32,8 @@ use deltos_data::{ObjectKind, ObjectRef};
 use deltos_drivers::ddl::{
     self, ColumnDef, Draft, Flavor, ForeignKeyDef, IndexDef, Plan, Staged, TableDef,
 };
+
+use deltos_drivers::sql::{Dialect, split_statements};
 
 use crate::snapshot::{SchemaSnapshot, SnapshotObject};
 
@@ -226,9 +234,7 @@ pub fn compare(
         diff.objects.push(ctx.pair(s, t, &mut phases));
     }
     ctx.added(&added, &mut phases, &mut diff.objects);
-    for t in removed {
-        diff.objects.push(ctx.removed(t, options, &mut phases));
-    }
+    ctx.removed(&removed, options, &mut phases, &mut diff.objects);
     diff.objects.sort_by(|a, b| a.name.cmp(&b.name));
     diff.statements = phases.into_script();
     diff
@@ -337,7 +343,58 @@ impl Ctx<'_> {
                 key.target.namespace = self.target.namespace.clone();
             }
         }
+        // Defaults and types that name the source schema name the target's instead:
+        // `nextval('src.items_id_seq')` becomes `nextval('tgt.items_id_seq')`.
+        if let (Some(from), Some(to)) = (
+            schema_of(&self.source.namespace),
+            schema_of(&self.target.namespace),
+        ) && from != to
+        {
+            for c in &mut def.columns {
+                c.type_name = requalify(&c.type_name, from, to, true);
+                if let Some(d) = &mut c.default {
+                    *d = requalify(d, from, to, false);
+                }
+            }
+        }
+        // SQLite reserves `sqlite_autoindex_` names for the indexes it makes itself.
+        if matches!(flavor, Flavor::Sqlite { .. }) {
+            for index in &mut def.indexes {
+                if index
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with("sqlite_autoindex_")
+                {
+                    index.name = ddl::index_name(flavor, &def.name, &index.columns, index.unique);
+                    index.sql = None;
+                }
+            }
+        }
         def
+    }
+
+    /// What the person should know about a column that is about to be created.
+    fn column_notes(&self, table: &str, c: &ColumnDef, existing: bool, notes: &mut Vec<String>) {
+        if let Some(to) = schema_of(&self.target.namespace)
+            && named_in_schema(&c.type_name, to)
+        {
+            notes.push(format!(
+                "{table}.{} uses the type {}, which must exist in the target first; types are not scripted.",
+                c.name,
+                c.type_name.trim()
+            ));
+        }
+        if existing
+            && !c.nullable
+            && c.default.as_deref().is_none_or(|d| d.trim().is_empty())
+            && !c.generated
+            && !c.type_name.to_ascii_lowercase().ends_with("serial")
+        {
+            notes.push(format!(
+                "{table}.{} is added as NOT NULL without a default; adding it fails if {table} has rows.",
+                c.name
+            ));
+        }
     }
 
     fn table_pair(
@@ -355,6 +412,7 @@ impl Ctx<'_> {
             schema_of(&self.source.namespace),
             schema_of(&self.target.namespace),
         );
+        let sqlite = matches!(flavor, Flavor::Sqlite { .. });
 
         // Columns. MongoDB's are a sample of fields, not a structure.
         let mut columns: Vec<Staged<ColumnDef>> = Vec::new();
@@ -376,12 +434,25 @@ impl Ctx<'_> {
                 match found {
                     Some((i, c)) => {
                         taken[i] = true;
-                        let same = same_column(flavor, c, w, schemas);
+                        let mut same = same_column(flavor, c, w, schemas);
+                        let extras = if flavor == Flavor::Mysql {
+                            mysql_extras(c, w)
+                        } else {
+                            None
+                        };
+                        if !same && (c.generated || w.generated) {
+                            // The planner would write a plain column over the expression.
+                            same = true;
+                            out.notes.push(format!(
+                                "{}.{} is a generated column; change it by hand.",
+                                t.object.name, c.name
+                            ));
+                        }
                         let mut def = if same { c.clone() } else { w.clone() };
                         // The name as the target has it: a case change alone is no change.
                         def.name = c.name.clone();
                         def.primary_key = c.primary_key;
-                        if !same {
+                        if !same || extras.is_some() {
                             out.details.push(Detail {
                                 change: Change::Changed,
                                 part: Part::Column,
@@ -389,6 +460,12 @@ impl Ctx<'_> {
                                 before: Some(describe_column(c)),
                                 after: Some(describe_column(w)),
                             });
+                        }
+                        if let Some(extras) = extras {
+                            out.notes.push(format!(
+                                "{}.{} differs in {extras}; that is reported, not scripted.",
+                                t.object.name, c.name
+                            ));
                         }
                         columns.push(Staged { from: Some(i), def });
                     }
@@ -400,10 +477,21 @@ impl Ctx<'_> {
                             before: None,
                             after: Some(describe_column(w)),
                         });
+                        if w.generated {
+                            out.notes.push(format!(
+                                "{}.{} is a generated column; add it by hand.",
+                                t.object.name, w.name
+                            ));
+                            continue;
+                        }
                         let mut def = w.clone();
                         if !key_same {
                             def.primary_key = None;
                         }
+                        if flavor == Flavor::Postgres {
+                            as_serial(&mut def);
+                        }
+                        self.column_notes(&t.object.name, &def, true, &mut out.notes);
                         columns.push(Staged { from: None, def });
                     }
                 }
@@ -458,7 +546,10 @@ impl Ctx<'_> {
                 .collect();
         }
 
-        // Indexes, matched by what they cover. The primary key's own index stays.
+        // Indexes, matched by what they cover and how. The primary key's own index stays.
+        let method = |info: &deltos_data::ObjectInfo, i: usize| {
+            info.indexes.get(i).and_then(|x| x.method.clone())
+        };
         let mut indexes: Vec<Staged<IndexDef>> = Vec::new();
         let mut taken = vec![false; current.indexes.len()];
         for (i, index) in current.indexes.iter().enumerate() {
@@ -471,16 +562,18 @@ impl Ctx<'_> {
             }
         }
         let mut new_indexes = Vec::new();
-        for w in wanted
+        for (j, w) in wanted
             .indexes
             .iter()
-            .filter(|w| !w.primary && !is_mongo_id(flavor, w))
+            .enumerate()
+            .filter(|(_, w)| !w.primary && !is_mongo_id(flavor, w))
         {
-            let found = current
-                .indexes
-                .iter()
-                .enumerate()
-                .find(|(i, c)| !taken[*i] && same_index(names, c, w));
+            let wanted_method = method(&s.info, j);
+            let found = current.indexes.iter().enumerate().find(|(i, c)| {
+                !taken[*i]
+                    && same_index(names, c, w)
+                    && same_method(method(&t.info, *i).as_deref(), wanted_method.as_deref())
+            });
             match found {
                 Some((i, c)) => {
                     taken[i] = true;
@@ -489,7 +582,7 @@ impl Ctx<'_> {
                         def: c.clone(),
                     });
                 }
-                None => new_indexes.push(w),
+                None => new_indexes.push((w, wanted_method)),
             }
         }
         for (i, c) in current.indexes.iter().enumerate() {
@@ -503,13 +596,17 @@ impl Ctx<'_> {
                 });
             }
         }
-        for w in new_indexes {
+        // SQLite indexes made by a statement of their own are made by it again, so a
+        // `WHERE`, an expression or a collation comes along. That runs after the plan.
+        let mut replayed = Vec::new();
+        for (w, wanted_method) in new_indexes {
             let mut def = IndexDef {
                 sql: None,
                 constraint: false,
                 ..w.clone()
             };
             let clash = |name: &str| indexes.iter().any(|k| names.same_name(&k.def.name, name));
+            let replay = sqlite && current.qualifier.is_empty() && !clash(&def.name);
             if clash(&def.name) {
                 let base = ddl::index_name(flavor, &current.name, &def.columns, def.unique);
                 let mut name = base.clone();
@@ -527,7 +624,18 @@ impl Ctx<'_> {
                 before: None,
                 after: Some(describe_index(&def)),
             });
-            indexes.push(Staged { from: None, def });
+            if let Some(m) = wanted_method
+                .filter(|m| flavor == Flavor::Postgres && !m.eq_ignore_ascii_case("btree"))
+            {
+                out.notes.push(format!(
+                    "Index {} uses {m} in the source and is written here as a plain index; adjust it before running.",
+                    def.name
+                ));
+            }
+            match w.sql.as_deref().filter(|_| replay) {
+                Some(sql) => replayed.push(sql.trim().trim_end_matches(';').to_owned()),
+                None => indexes.push(Staged { from: None, def }),
+            }
         }
 
         // Foreign keys, matched by what they say.
@@ -587,6 +695,18 @@ impl Ctx<'_> {
         let Some(flavor) = self.flavor else {
             return;
         };
+        // Keys this table gains wait until every table has its columns and indexes, since
+        // they may refer to ones added further down the script. SQLite checks keys only
+        // when rows change, and adding one there rebuilds the table, so it stays in one
+        // plan.
+        let separate = matches!(flavor, Flavor::Postgres | Flavor::Mysql);
+        let gained: Vec<Staged<ForeignKeyDef>> = if separate {
+            let (gained, kept) = keys.into_iter().partition(|k| k.from.is_none());
+            keys = kept;
+            gained
+        } else {
+            Vec::new()
+        };
         let draft = Draft {
             columns,
             indexes,
@@ -594,7 +714,7 @@ impl Ctx<'_> {
         };
         // Keys that go away are dropped first, in a plan of their own, where ALTER TABLE
         // can drop them without touching the rest of the table.
-        let early = matches!(flavor, Flavor::Postgres | Flavor::Mysql) && taken.iter().any(|t| !t);
+        let early = separate && taken.iter().any(|t| !t);
         let result = if early {
             split_key_drops(flavor, &current, &draft, &taken)
         } else {
@@ -604,13 +724,39 @@ impl Ctx<'_> {
             Ok((drops, main)) => {
                 out.statements.extend(drops.statements.iter().cloned());
                 out.statements.extend(main.statements.iter().cloned());
+                out.statements.extend(replayed.iter().cloned());
                 phases.drop_keys.extend(drops.statements);
                 phases.alter.extend(main.statements);
+                phases.alter.extend(replayed);
                 out.notes.extend(main.notes);
             }
-            Err(e) => out
-                .notes
-                .push(format!("{}: not scripted. {e}", t.object.name)),
+            Err(e) => {
+                out.notes
+                    .push(format!("{}: not scripted. {e}", t.object.name));
+                return;
+            }
+        }
+        if !gained.is_empty() {
+            let after = TableDef {
+                qualifier: current.qualifier.clone(),
+                name: current.name.clone(),
+                columns: draft.columns.iter().map(|c| c.def.clone()).collect(),
+                indexes: draft.indexes.iter().map(|i| i.def.clone()).collect(),
+                foreign_keys: draft.foreign_keys.iter().map(|k| k.def.clone()).collect(),
+                rebuild: current.rebuild.clone(),
+            };
+            let mut late = Draft::of(&after);
+            late.foreign_keys.extend(gained);
+            match ddl::plan(flavor, &after, &late) {
+                Ok(plan) => {
+                    out.statements.extend(plan.statements.iter().cloned());
+                    phases.late_keys.extend(plan.statements);
+                    out.notes.extend(plan.notes);
+                }
+                Err(e) => out
+                    .notes
+                    .push(format!("{}: keys not scripted. {e}", t.object.name)),
+            }
         }
     }
 
@@ -636,7 +782,38 @@ impl Ctx<'_> {
         let (order, cyclic) = creation_order(self.names, &self.target.namespace, &defs);
         let mut done = vec![false; defs.len()];
         for i in order {
+            done[i] = true;
+            let (s, out) = &mut tables[i];
             let mut def = defs[i].clone();
+            if matches!(flavor, Flavor::Sqlite { .. })
+                && let Some(replay) = sqlite_replay(&def, s.info.definition.as_deref())
+            {
+                // SQLite checks keys when rows change, not when tables are made, so the
+                // table's own statement runs as it is, keys and all.
+                out.statements.extend(replay.create.iter().cloned());
+                out.statements.extend(replay.triggers.iter().cloned());
+                phases.create.extend(replay.create);
+                phases.late_keys.extend(replay.triggers);
+                continue;
+            }
+            if flavor == Flavor::Mysql && def.columns.iter().any(|c| c.generated) {
+                out.notes.push(format!(
+                    "{}: not scripted. It has generated columns; create it from its definition.",
+                    def.name
+                ));
+                continue;
+            }
+            if flavor == Flavor::Postgres {
+                for c in &mut def.columns {
+                    as_serial(c);
+                }
+            }
+            for c in &def.columns {
+                self.column_notes(&def.name, c, false, &mut out.notes);
+            }
+            if let Some(note) = not_carried(flavor, &def.name, s) {
+                out.notes.push(note);
+            }
             let mut late = Vec::new();
             if cyclic.contains(&i) {
                 // Keys to new tables not made yet are added once every table exists.
@@ -652,8 +829,6 @@ impl Ctx<'_> {
                     !pending
                 });
             }
-            done[i] = true;
-            let out = &mut tables[i].1;
             let created = if flavor == Flavor::Mongo {
                 mongo_create(&def)
             } else {
@@ -693,27 +868,152 @@ impl Ctx<'_> {
         objects.extend(tables.into_iter().map(|(_, o)| o));
     }
 
+    /// Objects only in the target: kept, or, when asked, dropped. Views go first, since
+    /// they may read the tables; then tables, each after the tables that refer to it.
     fn removed(
         &self,
-        t: &SnapshotObject,
+        removed: &[&SnapshotObject],
         options: CompareOptions,
         phases: &mut Phases,
-    ) -> ObjectDiff {
-        let mut out = object_diff(&t.object.name, t.object.kind, Change::Removed);
-        if let Some(flavor) = self.flavor {
-            if options.drop_missing {
-                let statement = ddl::drop_table(flavor, &t.object);
-                out.statements.push(statement.clone());
-                phases.drop.push(statement);
-            } else {
+        objects: &mut Vec<ObjectDiff>,
+    ) {
+        let mut outs: Vec<ObjectDiff> = removed
+            .iter()
+            .map(|t| object_diff(&t.object.name, t.object.kind, Change::Removed))
+            .collect();
+        let Some(flavor) = self.flavor else {
+            objects.extend(outs);
+            return;
+        };
+        if !options.drop_missing {
+            for (t, out) in removed.iter().zip(&mut outs) {
                 out.notes.push(format!(
                     "{} is only in the target and is kept. Turn on dropping to remove it.",
                     t.object.name
                 ));
             }
+            objects.extend(outs);
+            return;
         }
-        out
+        let drop = |i: usize, outs: &mut Vec<ObjectDiff>, phases: &mut Phases| {
+            let statement = ddl::drop_table(flavor, &removed[i].object);
+            outs[i].statements.push(statement.clone());
+            phases.drop.push(statement);
+        };
+        for i in (0..removed.len()).filter(|&i| is_view(removed[i].object.kind)) {
+            drop(i, &mut outs, phases);
+        }
+        let tables: Vec<usize> = (0..removed.len())
+            .filter(|&i| !is_view(removed[i].object.kind))
+            .collect();
+        let defs: Vec<TableDef> = tables
+            .iter()
+            .map(|&i| TableDef::from_info(flavor, &removed[i].object, &removed[i].info))
+            .collect();
+        let (order, cyclic) = creation_order(self.names, &self.target.namespace, &defs);
+        if flavor.named_foreign_keys() {
+            // Tables that refer to each other in a cycle lose those keys first.
+            for &c in &cyclic {
+                let def = &defs[c];
+                let mut draft = Draft::of(def);
+                draft.foreign_keys.retain(|k| {
+                    k.def.target.namespace != self.target.namespace
+                        || !cyclic.iter().any(|&o| {
+                            o != c && self.names.same_name(&defs[o].name, &k.def.target.name)
+                        })
+                });
+                match ddl::plan(flavor, def, &draft) {
+                    Ok(plan) => {
+                        outs[tables[c]]
+                            .statements
+                            .extend(plan.statements.iter().cloned());
+                        phases.drop.extend(plan.statements);
+                    }
+                    Err(e) => outs[tables[c]]
+                        .notes
+                        .push(format!("{}: keys not scripted. {e}", def.name)),
+                }
+            }
+        }
+        for &k in order.iter().rev() {
+            drop(tables[k], &mut outs, phases);
+        }
+        objects.extend(outs);
     }
+}
+
+/// A new SQLite table's own statements, from its definition: `CREATE TABLE` and
+/// `CREATE INDEX` as written, and its triggers.
+struct Replay {
+    create: Vec<String>,
+    triggers: Vec<String>,
+}
+
+/// `None` when the definition cannot be run as it is: missing, not a plain
+/// `CREATE TABLE`, or for a table in an attached database, which it would not name.
+fn sqlite_replay(def: &TableDef, definition: Option<&str>) -> Option<Replay> {
+    let definition = definition?;
+    if !def.qualifier.is_empty() {
+        return None;
+    }
+    let mut replay = Replay {
+        create: Vec::new(),
+        triggers: Vec::new(),
+    };
+    for range in split_statements(definition, Dialect::Sqlite) {
+        let statement = definition.get(range)?.trim().trim_end_matches(';').trim();
+        if statement.is_empty() {
+            continue;
+        }
+        let words: Vec<String> = statement
+            .split_whitespace()
+            .take(3)
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let starts = |w: &[&str]| {
+            words
+                .iter()
+                .map(String::as_str)
+                .take(w.len())
+                .eq(w.iter().copied())
+        };
+        if replay.create.is_empty() {
+            if !starts(&["CREATE", "TABLE"]) {
+                return None;
+            }
+            replay.create.push(statement.to_owned());
+        } else if starts(&["CREATE", "INDEX"]) || starts(&["CREATE", "UNIQUE", "INDEX"]) {
+            replay.create.push(statement.to_owned());
+        } else {
+            replay.triggers.push(statement.to_owned());
+        }
+    }
+    (!replay.create.is_empty()).then_some(replay)
+}
+
+/// What `CREATE TABLE` from columns, keys and indexes leaves out of a new table that its
+/// definition has.
+fn not_carried(flavor: Flavor, name: &str, s: &SnapshotObject) -> Option<String> {
+    let definition = s.info.definition.as_deref()?.to_ascii_uppercase();
+    let mut missing = Vec::new();
+    if definition.contains("CHECK (") || definition.contains("CHECK(") {
+        missing.push("CHECK constraints");
+    }
+    if flavor == Flavor::Postgres && definition.contains(" EXCLUDE ") {
+        missing.push("exclusion constraints");
+    }
+    if flavor == Flavor::Mysql && definition.contains("ENGINE=") {
+        missing.push("table options such as the engine and character set");
+    }
+    if flavor == Flavor::Postgres {
+        missing.push("identity columns, collations and triggers");
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{name} is created from its columns, keys and indexes; {} are not carried. Compare with its definition before running.",
+            missing.join(", ")
+        )
+    })
 }
 
 /// Plans the removal of the keys not `kept` on their own, then the rest of the change from
@@ -863,8 +1163,30 @@ fn same_column(
     let comment = |c: &ColumnDef| c.comment.clone().filter(|c| !c.is_empty());
     ty(a) == ty(b)
         && a.nullable == b.nullable
-        && default(a, schemas.1) == default(b, schemas.0)
+        // Both sides name the target schema by now: see [`Ctx::wanted`].
+        && default(a, schemas.1) == default(b, schemas.1)
         && (!flavor.comments() || comment(a) == comment(b))
+}
+
+/// MySQL clauses the planner keeps rather than changes: collation, `AUTO_INCREMENT`,
+/// `ON UPDATE` and the like, and whether the column is generated. `None` when they agree.
+fn mysql_extras(a: &ColumnDef, b: &ColumnDef) -> Option<String> {
+    let norm = |t: &Option<String>| {
+        t.as_deref()
+            .map(|t| squash(t).to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+    };
+    let mut parts = Vec::new();
+    if norm(&a.collation) != norm(&b.collation) {
+        parts.push("collation");
+    }
+    if norm(&a.extra) != norm(&b.extra) {
+        parts.push("extra clauses");
+    }
+    if a.generated != b.generated {
+        parts.push("generated");
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// `nextval('app.items_id_seq'::regclass)` as `nextval('items_id_seq'::regclass)`, so two
@@ -878,12 +1200,78 @@ fn unqualify(default: &str, schema: Option<&str>) -> String {
     }
 }
 
+/// `text` with every name in the schema `from` moved to `to`: inside string literals
+/// (`'from.seq'`, `'"from".seq'`), after a cast (`::from.t`), quoted (`"from".t`), and,
+/// for a type, unquoted at the start.
+fn requalify(text: &str, from: &str, to: &str, is_type: bool) -> String {
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut out = text
+        .replace(&format!("'{from}."), &format!("'{to}."))
+        .replace(&format!("::{from}."), &format!("::{to}."))
+        .replace(&format!("{}.", quoted(from)), &format!("{}.", quoted(to)));
+    if is_type && let Some(rest) = out.trim_start().strip_prefix(&format!("{from}.")) {
+        out = format!("{to}.{rest}");
+    }
+    out
+}
+
+/// Whether a type name is qualified with `schema`, as a type of the database's own is.
+fn named_in_schema(type_name: &str, schema: &str) -> bool {
+    let t = type_name.trim();
+    t.starts_with(&format!("{schema}."))
+        || t.starts_with(&format!("\"{}\".", schema.replace('"', "\"\"")))
+}
+
+/// PostgreSQL: an integer column filled from a sequence is created as `serial`, which
+/// makes the sequence with it; the source's sequence is not in the target.
+fn as_serial(c: &mut ColumnDef) -> bool {
+    let fills = c
+        .default
+        .as_deref()
+        .is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("nextval("));
+    if !fills {
+        return false;
+    }
+    let serial = match c.type_name.trim().to_ascii_lowercase().as_str() {
+        "integer" | "int" | "int4" => "serial",
+        "bigint" | "int8" => "bigserial",
+        "smallint" | "int2" => "smallserial",
+        _ => return false,
+    };
+    c.type_name = serial.into();
+    c.default = None;
+    true
+}
+
 fn same_names(flavor: Flavor, a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| flavor.same_name(x, y))
 }
 
 fn same_index(flavor: Flavor, a: &IndexDef, b: &IndexDef) -> bool {
-    a.unique == b.unique && a.primary == b.primary && same_names(flavor, &a.columns, &b.columns)
+    a.unique == b.unique
+        && a.primary == b.primary
+        && same_names(flavor, &a.columns, &b.columns)
+        && match (a.sql.as_deref(), b.sql.as_deref()) {
+            (Some(x), Some(y)) => index_body(x) == index_body(y),
+            _ => true,
+        }
+}
+
+/// A SQLite `CREATE INDEX` from `ON` on, so two indexes that differ only in name match.
+fn index_body(sql: &str) -> String {
+    let text = squash(sql).to_ascii_lowercase();
+    match text.find(" on ") {
+        Some(at) => text[at + 4..].replace(['"', '`', '[', ']'], ""),
+        None => text,
+    }
+}
+
+/// Access methods agree, or one side does not say.
+fn same_method(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
+    }
 }
 
 fn same_key(flavor: Flavor, a: &ForeignKeyDef, b: &ForeignKeyDef) -> bool {

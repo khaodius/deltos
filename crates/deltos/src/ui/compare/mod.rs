@@ -101,7 +101,15 @@ pub struct ComparePanel {
 
 impl ComparePanel {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let subs = vec![cx.observe(&state, |_, _, cx| cx.notify())];
+        let subs = vec![
+            cx.observe(&state, |_, _, cx| cx.notify()),
+            // Closing the panel stops what it runs, ends their tasks and removes the
+            // temporary sync script.
+            cx.on_release(|this, cx| {
+                this.schema.stop(cx);
+                this.data.clear(cx);
+            }),
+        ];
         Self {
             state,
             focus: cx.focus_handle(),
@@ -702,11 +710,5 @@ impl Render for ComparePanel {
             .track_focus(&self.focus)
             .child(header)
             .child(body)
-    }
-}
-
-impl Drop for ComparePanel {
-    fn drop(&mut self) {
-        self.data.remove_script();
     }
 }

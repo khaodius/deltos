@@ -63,12 +63,22 @@ impl SchemaRun {
         if let Some(cancel) = self.running.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        // The run's own completion finishes its task, as cancelled.
         *self = Self {
             drop_missing: self.drop_missing,
             only_differences: self.only_differences,
-            task: self.task.take(),
             ..Self::default()
         };
+    }
+
+    /// Stops a running capture and ends its task.
+    pub fn stop(&mut self, cx: &mut App) {
+        if let Some(cancel) = self.running.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(task) = self.task.take() {
+            tasks::finish(task, TaskOutcome::Cancelled, cx);
+        }
     }
 
     /// Swaps the captured sides and compares again, without reading anything. Says
@@ -215,6 +225,9 @@ impl ComparePanel {
         self.schema.running = Some(cancel.clone());
         self.schema.task = task;
         let live_target = self.live(Which::Target);
+        // The run is known by its cancel flag: a stopped run that finishes after a new one
+        // started must not take the new one's place.
+        let token = cancel.clone();
         let job = cx.global::<Net>().run(async move {
             let s = fetch(source, cancel.clone()).await?;
             let t = fetch(target, cancel).await?;
@@ -225,17 +238,23 @@ impl ComparePanel {
                 .await
                 .unwrap_or_else(|| Err("The comparison stopped.".into()));
             this.update(cx, |this, cx| {
-                let cancelled = this
+                let current = this
                     .schema
                     .running
-                    .take()
-                    .is_none_or(|c| c.load(Ordering::Relaxed));
-                if let Some(task) = this.schema.task.take() {
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &token));
+                if current {
+                    this.schema.running = None;
+                    this.schema.task = None;
+                }
+                let cancelled = !current || token.load(Ordering::Relaxed);
+                if let Some(task) = task {
                     let outcome = match (&result, cancelled) {
                         (_, true) => TaskOutcome::Cancelled,
                         (Ok(_), _) => TaskOutcome::Done,
                         (Err(e), _) => TaskOutcome::Failed(e.clone()),
                     };
+                    // Does nothing when stopping already finished it.
                     tasks::finish(task, outcome, cx);
                 }
                 if cancelled {
@@ -259,13 +278,7 @@ impl ComparePanel {
     }
 
     fn stop_schema(&mut self, cx: &mut Context<Self>) {
-        if let Some(task) = self.schema.task {
-            tasks::cancel(task, cx);
-        }
-        if let Some(cancel) = self.schema.running.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.schema.task = None;
+        self.schema.stop(cx);
         cx.notify();
     }
 
@@ -311,7 +324,12 @@ impl ComparePanel {
             let Ok(Ok(Some(path))) = answer.await else {
                 return;
             };
-            let written = std::fs::write(&path, text);
+            let (path, written) = cx
+                .background_spawn(async move {
+                    let written = std::fs::write(&path, text);
+                    (path, written)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 match written {
                     Ok(()) => this.schema.notice = Some(format!("{done} {}", path.display())),

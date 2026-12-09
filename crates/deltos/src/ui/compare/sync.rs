@@ -10,6 +10,10 @@
 //! MongoDB targets get a `replaceOne` with `upsert` for a document to insert or change,
 //! which leaves it exactly as the source has it, and a `deleteOne` for a document only in
 //! the target, each matched on `_id`. These run in Deltos' shell and in `mongosh`.
+//!
+//! Deletes come first in the script, so a row that goes away frees any unique value a
+//! row inserted or updated after it takes over. They are written to `out` as they are
+//! found and the rest to `later`, which the caller appends.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -26,17 +30,27 @@ pub struct SyncWriter<W: Write> {
     table: String,
     /// The target's columns, when known; inserts leave out columns it lacks.
     columns: Option<HashSet<String>>,
+    /// The header and the deletes.
     out: W,
+    /// Inserts and updates, which run after every delete.
+    later: W,
     pub statements: u64,
 }
 
 impl<W: Write> SyncWriter<W> {
-    pub fn new(kind: DriverKind, table: String, columns: Option<HashSet<String>>, out: W) -> Self {
+    pub fn new(
+        kind: DriverKind,
+        table: String,
+        columns: Option<HashSet<String>>,
+        out: W,
+        later: W,
+    ) -> Self {
         Self {
             kind,
             table,
             columns,
             out,
+            later,
             statements: 0,
         }
     }
@@ -60,16 +74,23 @@ impl<W: Write> SyncWriter<W> {
             self.sql(change)
         };
         if let Some(statement) = statement {
-            self.out.write_all(statement.as_bytes())?;
-            self.out.write_all(b";\n")?;
+            let out = if matches!(change, RowChange::Extra { .. }) {
+                &mut self.out
+            } else {
+                &mut self.later
+            };
+            out.write_all(statement.as_bytes())?;
+            out.write_all(b";\n")?;
             self.statements += 1;
         }
         Ok(())
     }
 
-    pub fn finish(mut self) -> io::Result<W> {
+    /// Flushes both parts and hands them back: `out`, then `later`, make the script.
+    pub fn finish(mut self) -> io::Result<(W, W)> {
         self.out.flush()?;
-        Ok(self.out)
+        self.later.flush()?;
+        Ok((self.out, self.later))
     }
 
     fn literal(&self, value: &Value) -> String {
@@ -201,11 +222,13 @@ mod tests {
         changes: &[RowChange],
     ) -> String {
         let columns = columns.map(|c| c.iter().map(|s| s.to_string()).collect());
-        let mut w = SyncWriter::new(kind, table.into(), columns, Vec::new());
+        let mut w = SyncWriter::new(kind, table.into(), columns, Vec::new(), Vec::new());
         for c in changes {
             w.write(c).unwrap();
         }
-        String::from_utf8(w.finish().unwrap()).unwrap()
+        let (mut out, later) = w.finish().unwrap();
+        out.extend(later);
+        String::from_utf8(out).unwrap()
     }
 
     fn sample() -> Vec<RowChange> {
@@ -242,8 +265,8 @@ mod tests {
         );
         assert_eq!(
             out,
-            "INSERT INTO \"public\".\"t\" (\"id\", \"name\") VALUES (1, 'O''Brien');\n\
-             DELETE FROM \"public\".\"t\" WHERE \"id\" = 2;\n\
+            "DELETE FROM \"public\".\"t\" WHERE \"id\" = 2;\n\
+             INSERT INTO \"public\".\"t\" (\"id\", \"name\") VALUES (1, 'O''Brien');\n\
              UPDATE \"public\".\"t\" SET \"name\" = NULL WHERE \"id\" = 3;\n"
         );
         let out = script(DriverKind::Mysql, "`t`", None, &sample());
@@ -277,8 +300,8 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "db.getCollection(\"c\").replaceOne({{ \"_id\": ObjectId(\"{hex}\") }}, {{ \"_id\": ObjectId(\"{hex}\"), \"tags\": [\"a\"] }}, {{ \"upsert\": true }});\n\
-                 db.getCollection(\"c\").deleteOne({{ \"_id\": ObjectId(\"{hex}\") }});\n"
+                "db.getCollection(\"c\").deleteOne({{ \"_id\": ObjectId(\"{hex}\") }});\n\
+                 db.getCollection(\"c\").replaceOne({{ \"_id\": ObjectId(\"{hex}\") }}, {{ \"_id\": ObjectId(\"{hex}\"), \"tags\": [\"a\"] }}, {{ \"upsert\": true }});\n"
             )
         );
     }

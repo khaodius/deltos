@@ -19,6 +19,13 @@ pub fn key_cmp(a: &Value, b: &Value, kind: ValueKind) -> Ordering {
     if let (Some(x), Some(y)) = (number(a, kind), number(b, kind)) {
         return x.cmp(&y);
     }
+    // Infinities and NaN have no exact form; as floats, -inf sorts first and NaN last,
+    // as PostgreSQL sorts them.
+    if let (Some(x), Some(y)) = (float(a, kind), float(b, kind))
+        && (!x.is_finite() || !y.is_finite())
+    {
+        return x.total_cmp(&y);
+    }
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) | (Value::Json(x), Value::Json(y)) => {
@@ -26,6 +33,23 @@ pub fn key_cmp(a: &Value, b: &Value, kind: ValueKind) -> Ordering {
         }
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// The value as a float, for the numbers [`number`] has no exact form for.
+fn float(v: &Value, kind: ValueKind) -> Option<f64> {
+    match v {
+        // Every NaN is the same, and sorts last.
+        Value::Float(f) if f.is_nan() => Some(f64::NAN),
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => Some(*i as f64),
+        Value::Text(s) if kind.is_numeric() => match s.trim().to_ascii_lowercase().as_str() {
+            "nan" => Some(f64::NAN),
+            "infinity" | "inf" | "+infinity" => Some(f64::INFINITY),
+            "-infinity" | "-inf" => Some(f64::NEG_INFINITY),
+            t => t.parse().ok(),
+        },
+        _ => None,
     }
 }
 
@@ -187,6 +211,28 @@ mod tests {
 
     fn t(s: &str) -> Value {
         Value::text(s)
+    }
+
+    #[test]
+    fn infinities_and_nan_sort_at_the_ends() {
+        let f = ValueKind::Float;
+        let sorted = [
+            Value::Float(f64::NEG_INFINITY),
+            Value::Int(-5),
+            Value::Float(2.5),
+            t("1e300"),
+            Value::Float(f64::INFINITY),
+            t("NaN"),
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(key_cmp(a, b, f), i.cmp(&j), "{a:?} vs {b:?}");
+            }
+        }
+        assert_eq!(
+            key_cmp(&Value::Float(f64::NAN), &Value::Float(-f64::NAN), f),
+            Ordering::Equal
+        );
     }
 
     #[test]

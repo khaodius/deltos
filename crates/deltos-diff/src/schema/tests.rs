@@ -497,3 +497,287 @@ fn mysql_names_match_without_case() {
     );
     assert!(run(&source, &target).is_same());
 }
+
+#[test]
+fn new_tables_filled_from_a_sequence_are_serial_in_the_target_schema() {
+    let source = Side::pg("dev").table(
+        "t",
+        vec![
+            Column {
+                default: Some("nextval('dev.t_id_seq'::regclass)".into()),
+                ..id()
+            },
+            Column {
+                default: Some("'open'::dev.state".into()),
+                ..col("state", "dev.state")
+            },
+        ],
+        vec![],
+        vec![],
+    );
+    let diff = run(&source, &Side::pg("prod"));
+    let script = diff.script("dev", "prod");
+    assert!(script.contains("\"id\" serial NOT NULL"), "{script}");
+    assert!(!script.contains("nextval"), "{script}");
+    assert!(script.contains("prod.state"), "{script}");
+    assert!(
+        !script.contains("dev.state") && !script.contains("dev.t_id"),
+        "{script}"
+    );
+    assert!(
+        diff.objects[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("must exist in the target")),
+        "{:#?}",
+        diff.objects[0].notes
+    );
+}
+
+#[test]
+fn dropped_tables_go_after_the_tables_that_refer_to_them() {
+    let source = Side::pg("public");
+    let target = Side::pg("public")
+        .table("a_users", vec![id()], vec![], vec![])
+        .table(
+            "b_orders",
+            vec![id(), col("user_id", "integer")],
+            vec![],
+            vec![fk(
+                "b_orders_user_id_fkey",
+                "user_id",
+                &ns("public"),
+                "a_users",
+            )],
+        )
+        .object(
+            "z_report",
+            ObjectKind::View,
+            ObjectInfo {
+                definition: Some("SELECT 1".into()),
+                ..Default::default()
+            },
+        );
+    let diff = compare(
+        &source.snapshot,
+        &target.snapshot,
+        CompareOptions { drop_missing: true },
+    );
+    assert!(position(&diff, "DROP VIEW") < position(&diff, "\"b_orders\""));
+    assert!(position(&diff, "\"b_orders\"") < position(&diff, "\"a_users\""));
+}
+
+#[test]
+fn dropped_tables_in_a_cycle_lose_their_keys_first() {
+    let target = Side::pg("public")
+        .table(
+            "a",
+            vec![id(), col("b_id", "integer")],
+            vec![],
+            vec![fk("a_b_id_fkey", "b_id", &ns("public"), "b")],
+        )
+        .table(
+            "b",
+            vec![id(), col("a_id", "integer")],
+            vec![],
+            vec![fk("b_a_id_fkey", "a_id", &ns("public"), "a")],
+        );
+    let diff = compare(
+        &Side::pg("public").snapshot,
+        &target.snapshot,
+        CompareOptions { drop_missing: true },
+    );
+    let first_drop = position(&diff, "DROP TABLE");
+    assert!(position(&diff, "DROP CONSTRAINT \"a_b_id_fkey\"") < first_drop);
+    assert!(position(&diff, "DROP CONSTRAINT \"b_a_id_fkey\"") < first_drop);
+}
+
+#[test]
+fn keys_existing_tables_gain_come_after_every_alter() {
+    // `a` gains a key to a column `b` only gains further down the script.
+    let source = Side::pg("public")
+        .table(
+            "a",
+            vec![id(), col("code", "text")],
+            vec![],
+            vec![ForeignKey {
+                target_columns: vec!["code".into()],
+                ..fk("a_code_fkey", "code", &ns("public"), "b")
+            }],
+        )
+        .table(
+            "b",
+            vec![id(), col("code", "text")],
+            vec![index("b_code_key", &["code"], true)],
+            vec![],
+        );
+    let target = Side::pg("public")
+        .table("a", vec![id(), col("code", "text")], vec![], vec![])
+        .table("b", vec![id()], vec![], vec![]);
+    let diff = run(&source, &target);
+    let key = position(&diff, "a_code_fkey");
+    assert!(
+        key > position(&diff, "ADD COLUMN \"code\""),
+        "{:#?}",
+        diff.statements
+    );
+    assert!(
+        key > position(&diff, "b_code_key"),
+        "{:#?}",
+        diff.statements
+    );
+}
+
+#[test]
+fn new_sqlite_tables_are_made_from_their_definition() {
+    let side = || Side::new(DriverKind::Sqlite, vec!["main".into()]);
+    let definition = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT CHECK (a <> ''), b TEXT UNIQUE);\n\n\
+        CREATE INDEX t_a ON t (a) WHERE a IS NOT NULL;\n\n\
+        CREATE TRIGGER t_touch AFTER UPDATE ON t BEGIN SELECT 1; END;";
+    let source = side().object(
+        "t",
+        ObjectKind::Table,
+        ObjectInfo {
+            columns: vec![id(), col("a", "TEXT"), col("b", "TEXT")],
+            indexes: vec![
+                index("sqlite_autoindex_t_1", &["b"], true),
+                index("t_a", &["a"], false),
+            ],
+            definition: Some(definition.into()),
+            ..Default::default()
+        },
+    );
+    let diff = run(&source, &side());
+    assert_eq!(diff.statements.len(), 3, "{:#?}", diff.statements);
+    assert!(diff.statements[0].contains("CHECK (a <> '')"));
+    assert!(diff.statements[1].contains("WHERE a IS NOT NULL"));
+    assert!(diff.statements[2].starts_with("CREATE TRIGGER"));
+    assert!(
+        !diff
+            .statements
+            .iter()
+            .any(|s| s.contains("sqlite_autoindex"))
+    );
+}
+
+#[test]
+fn sqlite_never_names_a_new_index_as_its_own() {
+    let side = || Side::new(DriverKind::Sqlite, vec!["main".into()]);
+    let source = side().table(
+        "t",
+        vec![id(), col("b", "TEXT")],
+        vec![index("sqlite_autoindex_t_1", &["b"], true)],
+        vec![],
+    );
+    let target = side().table("t", vec![id(), col("b", "TEXT")], vec![], vec![]);
+    let diff = run(&source, &target);
+    assert!(!diff.statements.is_empty());
+    assert!(
+        !diff
+            .statements
+            .iter()
+            .any(|s| s.contains("sqlite_autoindex")),
+        "{:#?}",
+        diff.statements
+    );
+}
+
+#[test]
+fn index_methods_and_partial_sqlite_indexes_differ() {
+    let pg = |method: &str| {
+        Side::pg("public").table(
+            "t",
+            vec![id(), col("tags", "jsonb")],
+            vec![Index {
+                method: Some(method.into()),
+                ..index("t_tags_idx", &["tags"], false)
+            }],
+            vec![],
+        )
+    };
+    let diff = run(&pg("gin"), &pg("btree"));
+    assert!(!diff.is_same());
+    assert!(diff.objects[0].notes.iter().any(|n| n.contains("gin")));
+
+    let side = || Side::new(DriverKind::Sqlite, vec!["main".into()]);
+    let with = |sql: &str| {
+        side().object(
+            "t",
+            ObjectKind::Table,
+            ObjectInfo {
+                columns: vec![id(), col("a", "TEXT")],
+                indexes: vec![index("t_a", &["a"], false)],
+                definition: Some(format!(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);\n\n{sql};"
+                )),
+                ..Default::default()
+            },
+        )
+    };
+    let partial = with("CREATE INDEX t_a ON t (a) WHERE a IS NOT NULL");
+    let plain = with("CREATE INDEX t_a ON t (a)");
+    let renamed = with("CREATE INDEX other ON t (a) WHERE a IS NOT NULL");
+    assert!(!run(&partial, &plain).is_same());
+    assert!(run(&partial, &renamed).is_same());
+    let diff = run(&partial, &plain);
+    assert!(
+        diff.statements
+            .iter()
+            .any(|s| s.contains("WHERE a IS NOT NULL")),
+        "{:#?}",
+        diff.statements
+    );
+}
+
+#[test]
+fn a_new_not_null_column_without_a_default_is_flagged() {
+    let source = Side::pg("public").table(
+        "t",
+        vec![
+            id(),
+            Column {
+                nullable: Some(false),
+                ..col("a", "text")
+            },
+        ],
+        vec![],
+        vec![],
+    );
+    let target = Side::pg("public").table("t", vec![id()], vec![], vec![]);
+    let diff = run(&source, &target);
+    assert!(
+        diff.objects[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("NOT NULL without a default")),
+        "{:#?}",
+        diff.objects[0].notes
+    );
+}
+
+#[test]
+fn mysql_collation_changes_are_reported() {
+    let side = |collation: &str| {
+        Side::new(DriverKind::Mysql, vec!["app".into()]).object(
+            "t",
+            ObjectKind::Table,
+            ObjectInfo {
+                columns: vec![id(), col("a", "varchar(10)")],
+                indexes: vec![pk_index("t")],
+                definition: Some(format!(
+                    "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `a` varchar(10) COLLATE {collation} DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB"
+                )),
+                ..Default::default()
+            },
+        )
+    };
+    let diff = run(&side("utf8mb4_bin"), &side("utf8mb4_general_ci"));
+    assert!(!diff.is_same());
+    assert!(diff.statements.is_empty(), "{:#?}", diff.statements);
+    assert!(
+        diff.objects[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("collation"))
+    );
+}

@@ -67,8 +67,16 @@ fn a_migration_makes_the_target_match() {
         "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, name TEXT);
          CREATE UNIQUE INDEX users_email ON users (email);
          CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users (id), total REAL);
-         CREATE INDEX orders_user ON orders (user_id)",
+         CREATE INDEX orders_user ON orders (user_id);
+         CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT CHECK (name <> '') UNIQUE);
+         CREATE INDEX tags_named ON tags (name) WHERE name IS NOT NULL",
     );
+    // A trigger has semicolons of its own, so it goes in as one statement.
+    block_on(dev.apply_schema(
+        &["main".to_string()],
+        &["CREATE TRIGGER tags_touch AFTER UPDATE ON tags BEGIN SELECT 1; END".to_string()],
+    ))
+    .unwrap();
     let prod = open(
         "schema-prod",
         "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, legacy TEXT);
@@ -81,6 +89,10 @@ fn a_migration_makes_the_target_match() {
     assert!(!diff.statements.is_empty(), "{diff:#?}");
     block_on(prod.apply_schema(&["main".to_string()], &diff.statements))
         .unwrap_or_else(|e| panic!("{e}\n{}", diff.script("dev", "prod")));
+    let script = diff.script("dev", "prod");
+    assert!(script.contains("CHECK (name <> '')"), "{script}");
+    assert!(script.contains("WHERE name IS NOT NULL"), "{script}");
+    assert!(script.contains("CREATE TRIGGER tags_touch"), "{script}");
     let after = schema::compare(&source, &capture(&prod, "prod"), CompareOptions::default());
     assert!(
         after.is_same(),

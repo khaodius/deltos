@@ -6,7 +6,7 @@
 //! small enough to edit there.
 
 use std::collections::HashSet;
-use std::io::BufWriter;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deltos_data::{DriverKind, Error, ObjectKind, ObjectRef, Value};
-use deltos_diff::data::{self, BrowseSource, DataDiffOptions};
-use deltos_diff::{DataSummary, RowChange};
+use deltos_diff::data::{self, BrowseSource, ColumnChange, DataDiffOptions};
+use deltos_diff::{DataSummary, Field, RowChange};
 use deltos_drivers::ddl::{self, Flavor};
 use gpui::{
     ClipboardItem, Context, ElementId, FontWeight, IntoElement, SharedString, Window, div,
@@ -47,7 +47,8 @@ struct Live {
 
 struct Outcome {
     summary: DataSummary,
-    samples: Vec<RowChange>,
+    /// Shared with each frame rather than copied into it.
+    samples: Arc<Vec<RowChange>>,
     statements: u64,
     bytes: u64,
     key: Vec<String>,
@@ -89,16 +90,87 @@ impl DataRun {
     }
 }
 
-/// A file name of its own for each script this process writes.
+/// A file name of its own for each script this process writes, hard to guess, since the
+/// script holds row data and the temporary directory may be shared.
 fn script_path(kind: DriverKind) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(n);
+    hasher.write_u32(std::process::id());
     let ext = if kind == DriverKind::Mongodb {
         "js"
     } else {
         "sql"
     };
-    std::env::temp_dir().join(format!("deltos-sync-{}-{n}.{ext}", std::process::id()))
+    std::env::temp_dir().join(format!("deltos-sync-{:016x}.{ext}", hasher.finish()))
+}
+
+/// Creates a file only this user can read, failing if anything is already there.
+fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// A difference as the panel keeps it to show: without the whole row, and with long
+/// values cut, so the sample stays small whatever the table holds.
+fn slim(change: &RowChange) -> RowChange {
+    fn cut(v: &Value) -> Value {
+        const MAX: usize = 120;
+        match v {
+            Value::Text(s) | Value::Json(s) if s.len() > MAX => {
+                let end = (0..=MAX)
+                    .rev()
+                    .find(|&i| s.is_char_boundary(i))
+                    .unwrap_or(0);
+                let text = format!("{}…", &s[..end]);
+                if matches!(v, Value::Json(_)) {
+                    Value::Json(text.into())
+                } else {
+                    Value::text(text)
+                }
+            }
+            Value::Bytes(b) if b.len() > MAX => Value::Bytes(b[..MAX].into()),
+            _ => v.clone(),
+        }
+    }
+    let key = |key: &[Field]| -> Vec<Field> {
+        key.iter()
+            .map(|f| Field {
+                name: f.name.clone(),
+                kind: f.kind,
+                value: cut(&f.value),
+            })
+            .collect()
+    };
+    match change {
+        RowChange::Missing { key: k, .. } => RowChange::Missing {
+            key: key(k),
+            values: Vec::new(),
+        },
+        RowChange::Extra { key: k } => RowChange::Extra { key: key(k) },
+        RowChange::Changed {
+            key: k, changes, ..
+        } => RowChange::Changed {
+            key: key(k),
+            changes: changes
+                .iter()
+                .map(|c| ColumnChange {
+                    column: c.column.clone(),
+                    before: cut(&c.before),
+                    after: cut(&c.after),
+                })
+                .collect(),
+            values: Vec::new(),
+        },
+    }
 }
 
 fn names(text: &str) -> Vec<String> {
@@ -266,7 +338,7 @@ impl ComparePanel {
                     Ok((summary, key, statements, bytes)) => {
                         this.data.outcome = Some(Outcome {
                             summary,
-                            samples,
+                            samples: Arc::new(samples),
                             statements,
                             bytes,
                             key,
@@ -299,16 +371,30 @@ impl ComparePanel {
         cx.notify();
     }
 
-    fn script_contents(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let path = self.data.script.clone()?;
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(e) => {
-                self.data.error = Some(format!("Could not read the sync script: {e}"));
+    /// Reads the script off the window's thread, then hands it to `then`.
+    fn with_script(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+    ) {
+        let Some(path) = self.data.script.clone() else {
+            return;
+        };
+        let read = cx.background_spawn(async move { std::fs::read_to_string(&path) });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |this, cx| {
+                match read {
+                    Ok(text) => then(this, text, cx),
+                    Err(e) => {
+                        this.data.error = Some(format!("Could not read the sync script: {e}"))
+                    }
+                }
                 cx.notify();
-                None
-            }
-        }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn save_script(&mut self, cx: &mut Context<Self>) {
@@ -327,7 +413,12 @@ impl ComparePanel {
             let Ok(Ok(Some(to))) = answer.await else {
                 return;
             };
-            let copied = std::fs::copy(&path, &to);
+            let (to, copied) = cx
+                .background_spawn(async move {
+                    let copied = std::fs::copy(&path, &to);
+                    (to, copied)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 match copied {
                     Ok(_) => {
@@ -399,12 +490,14 @@ impl ComparePanel {
             body = body.child(div().px(px(12.)).py(px(4.)).child(note(n.clone(), t)));
         }
 
-        let (summary, samples, statements): (DataSummary, Vec<RowChange>, u64) =
+        // While the comparison runs, the first rows found are shown; they are small, see
+        // [`slim`].
+        let (summary, samples, statements): (DataSummary, Arc<Vec<RowChange>>, u64) =
             match (&self.data.live, &self.data.outcome) {
                 (Some(live), _) => match live.lock() {
                     Ok(l) => (
                         l.summary.clone(),
-                        l.samples.iter().take(100).cloned().collect(),
+                        Arc::new(l.samples.iter().take(100).cloned().collect()),
                         l.statements,
                     ),
                     Err(_) => return body.into_any_element(),
@@ -527,11 +620,10 @@ impl ComparePanel {
                 el.child(
                     button("compare-data-copy", "Copy", ButtonStyle::Ghost, t).on_click(
                         cx.listener(|this, _, _, cx| {
-                            if let Some(text) = this.script_contents(cx) {
+                            this.with_script(cx, |this, text, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                                 this.data.notice = Some("Copied the sync script".into());
-                                cx.notify();
-                            }
+                            });
                         }),
                     ),
                 )
@@ -552,9 +644,9 @@ impl ComparePanel {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         let target = this.data.outcome.as_ref().map(|o| o.target.clone());
-                        if let Some(text) = this.script_contents(cx) {
+                        this.with_script(cx, move |this, text, cx| {
                             this.open_in_query(target, text, cx);
-                        }
+                        });
                     })),
                 )
             })
@@ -595,6 +687,12 @@ async fn compare_tables(
 ) -> Result<(DataSummary, Vec<String>, u64, u64), Error> {
     let source_info = source.conn.describe(&source.object).await?;
     let target_info = target.conn.describe(&target.object).await?;
+    if documents && !key.is_empty() && key != ["_id"] {
+        return Err(Error::Other(
+            "Documents are matched on _id, which the sync script needs. Leave Key empty or type _id."
+                .into(),
+        ));
+    }
     let key = if !key.is_empty() {
         key
     } else if documents {
@@ -625,8 +723,17 @@ async fn compare_tables(
         ),
     };
     let io = |e: std::io::Error| Error::Other(format!("Could not write the sync script: {e}"));
-    let file = std::fs::File::create(&path).map_err(io)?;
-    let mut writer = SyncWriter::new(target.kind, table, columns, BufWriter::new(file));
+    let file = create_private(&path).map_err(io)?;
+    // Inserts and updates wait in a file of their own until every delete is written.
+    let later_path = path.with_extension("later");
+    let later = create_private(&later_path).map_err(io)?;
+    let mut writer = SyncWriter::new(
+        target.kind,
+        table,
+        columns,
+        BufWriter::new(file),
+        BufWriter::new(later),
+    );
     writer.header(&labels.0, &labels.1).map_err(io)?;
     let options = DataDiffOptions {
         key: key.clone(),
@@ -643,7 +750,7 @@ async fn compare_tables(
             if let Ok(mut l) = live_change.lock() {
                 l.statements = writer.statements;
                 if l.samples.len() < SAMPLE_LIMIT {
-                    l.samples.push(change);
+                    l.samples.push(slim(&change));
                 }
             }
             Ok(())
@@ -654,13 +761,28 @@ async fn compare_tables(
             }
             !cancel.load(Ordering::Relaxed)
         };
-        data::compare(&mut a, &mut b, &options, &mut on_change, &mut progress).await?
+        data::compare(&mut a, &mut b, &options, &mut on_change, &mut progress).await
     };
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
     let statements = writer.statements;
-    writer.finish().map_err(io)?;
+    let joined = summary.and_then(|summary| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let (out, later) = writer.finish().map_err(io)?;
+        let mut out = out.into_inner().map_err(|e| io(e.into_error()))?;
+        let mut later = later.into_inner().map_err(|e| io(e.into_error()))?;
+        later.seek(SeekFrom::Start(0)).map_err(io)?;
+        std::io::copy(&mut later, &mut out).map_err(io)?;
+        out.flush().map_err(io)?;
+        Ok(summary)
+    });
+    let _ = std::fs::remove_file(&later_path);
+    if joined.is_err() {
+        // Stopped or failed, perhaps after the panel let go of the file: nothing else
+        // removes it then.
+        let _ = std::fs::remove_file(&path);
+    }
+    let summary = joined?;
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
     Ok((summary, key, statements, bytes))
 }
@@ -751,4 +873,64 @@ fn sample_row(i: usize, change: &RowChange, t: &Theme) -> impl IntoElement {
                 .text_color(t.text_muted)
                 .child(detail),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltos_data::ValueKind;
+
+    #[test]
+    fn samples_keep_no_rows_and_no_long_values() {
+        let long = "é".repeat(500);
+        let field = |name: &str, value: Value| Field {
+            name: name.into(),
+            kind: ValueKind::Text,
+            value,
+        };
+        let change = RowChange::Changed {
+            key: vec![field("id", Value::text(long.clone()))],
+            changes: vec![ColumnChange {
+                column: "body".into(),
+                before: Value::Bytes(vec![7; 10_000].into()),
+                after: Value::Json(format!("\"{long}\"").into()),
+            }],
+            values: vec![field("body", Value::text(long.clone()))],
+        };
+        let RowChange::Changed {
+            key,
+            changes,
+            values,
+        } = slim(&change)
+        else {
+            panic!("changed stays changed");
+        };
+        assert!(values.is_empty());
+        let Value::Text(k) = &key[0].value else {
+            panic!("text stays text")
+        };
+        assert!(k.len() <= 124 && k.ends_with('…'));
+        assert!(matches!(&changes[0].before, Value::Bytes(b) if b.len() == 120));
+        assert!(matches!(&changes[0].after, Value::Json(j) if j.len() <= 124));
+    }
+
+    #[test]
+    fn scripts_are_private_and_never_reuse_a_path() {
+        let a = script_path(DriverKind::Postgres);
+        let b = script_path(DriverKind::Postgres);
+        assert_ne!(a, b);
+        let file = create_private(&a).unwrap();
+        assert!(
+            create_private(&a).is_err(),
+            "an existing file is not opened"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(file);
+        std::fs::remove_file(&a).unwrap();
+    }
 }
