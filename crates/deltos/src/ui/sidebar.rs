@@ -229,7 +229,9 @@ impl ObjectsPanel {
                     state.update(cx, |s, cx| s.show_in_graph(&s6, focus, cx));
                 }));
                 // A PostgreSQL database holds schemas; tables go in those.
+                // Only drivers with a DDL flavor can build one.
                 if edit::speaks_sql(kind)
+                    && deltos_drivers::ddl::Flavor::of(kind, "").is_some()
                     && !(kind == deltos_data::DriverKind::Postgres && path.len() < 2)
                 {
                     let (state, s4, p4) = (this.clone(), sid.clone(), path.clone());

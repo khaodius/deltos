@@ -62,7 +62,9 @@ Commands:
   help, version
 
 <conn> is a saved connection's name or id, `demo`, or a link: postgres://...,
-mysql://..., mariadb://..., mongodb://..., sqlite:///path or a SQLite file path.
+mysql://..., mariadb://..., mongodb://..., sqlite:///path, duckdb:///path, or the
+path of a SQLite or DuckDB file. A CSV, TSV, Parquet or JSON file, or a folder of
+them, opens in DuckDB with each file as a view.
 
 Query:
   -e, --execute SQL      a statement to run; repeat for more. A script with several

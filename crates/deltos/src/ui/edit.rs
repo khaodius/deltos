@@ -130,6 +130,7 @@ pub fn literal(kind: DriverKind, v: &Value) -> String {
 pub fn table_name(kind: DriverKind, object: &ObjectRef) -> String {
     let mut parts: Vec<&str> = match kind {
         // Postgres namespaces are database then schema; a statement names the schema only.
+        // A DuckDB session can attach several databases, so its names keep all three parts.
         DriverKind::Postgres => object
             .namespace
             .iter()

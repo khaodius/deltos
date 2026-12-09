@@ -84,7 +84,8 @@ fn placeholder(op: FilterOp) -> &'static str {
 /// The SQL flavour of a driver, for the preview.
 pub fn dialect(kind: DriverKind) -> Option<Dialect> {
     match kind {
-        DriverKind::Postgres => Some(Dialect::Postgres),
+        // DuckDB reads PostgreSQL's quoting and literals.
+        DriverKind::Postgres | DriverKind::Duckdb => Some(Dialect::Postgres),
         DriverKind::Mysql => Some(Dialect::Mysql),
         DriverKind::Sqlite => Some(Dialect::Sqlite),
         _ => None,

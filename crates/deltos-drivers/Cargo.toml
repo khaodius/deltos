@@ -10,10 +10,13 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["postgres", "mysql", "sqlite", "mongodb"]
+default = ["postgres", "mysql", "sqlite", "duckdb", "mongodb"]
 postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:bytes", "tls"]
 mysql = ["dep:mysql_async"]
 sqlite = ["dep:rusqlite"]
+# DuckDB is built from source with its Parquet and JSON readers, so local data files open
+# with no download at run time.
+duckdb = ["dep:duckdb"]
 mongodb = ["dep:mongodb", "dep:bson"]
 # Shared rustls setup. Every driver uses the ring provider, which builds with a plain C
 # compiler on Linux, macOS and Windows MSVC and needs no system OpenSSL.
@@ -38,6 +41,8 @@ mysql_async = { version = "0.37", optional = true, default-features = false, fea
 
 # 0.41 needs Rust 1.89.
 rusqlite = { version = "0.40", optional = true, default-features = false, features = ["bundled", "column_decltype"] }
+
+duckdb = { version = "1.20001", optional = true, default-features = false, features = ["bundled", "parquet", "json", "vtab-arrow"] }
 
 mongodb = { version = "3.10", optional = true, default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver"] }
 bson = { version = "3.1", optional = true, features = ["serde_json-1"] }

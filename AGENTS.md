@@ -31,7 +31,7 @@ A Cargo workspace. Everything is Rust, and the UI is [GPUI](https://www.gpui.rs)
 | --- | --- |
 | `crates/deltos` | The app: windows, the title bar, the panel workspace, the settings screen, and the glue between drivers, grid and UI |
 | `crates/deltos-data` | The driver contract every database driver implements: connections, schema, queries, row streams and `Value`. Change it with care; every driver follows it |
-| `crates/deltos-drivers` | The drivers: PostgreSQL, MySQL and MariaDB, SQLite and MongoDB. Integration tests run against live servers in CI when the `DELTOS_TEST_*_URL` variables are set, and skip otherwise |
+| `crates/deltos-drivers` | The drivers: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB (database files and CSV, Parquet and JSON files) and MongoDB, plus the registry for drivers added at run time (`plugins`). Integration tests run against live servers in CI when the `DELTOS_TEST_*_URL` variables are set, and skip otherwise |
 | `crates/deltos-grid` | The bounded row cache and on-disk spill store behind the table view, which is what keeps memory flat on huge tables |
 | `crates/deltos-graph` | The graph view's model: where every namespace and object sits, the camera, saved views and the relation sources (foreign keys, MongoDB references). No UI code |
 | `crates/deltos-dock` | The dock layout model: splits, tabs and floating panel windows, serialized so a layout survives restarts |
@@ -52,6 +52,11 @@ cargo build -p deltos
 
 If you are short on disk, set `CARGO_INCREMENTAL=0`; the debug target directory grows large
 with incremental builds.
+
+The DuckDB driver builds DuckDB itself from C++ source (`libduckdb-sys` with `bundled`). The
+first build takes about 20 minutes on four cores; after that it is cached like any other
+dependency. `cargo check` and `cargo clippy` each build it once, since build scripts are
+fingerprinted per tool.
 
 The Windows build needs the MSVC toolchain. Windows-only code (`#[cfg(windows)]`) is verified
 by CI only. Keep it small and simple to review.

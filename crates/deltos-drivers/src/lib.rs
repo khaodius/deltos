@@ -1,4 +1,4 @@
-//! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite and MongoDB, each
+//! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB and MongoDB, each
 //! implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a cargo
 //! feature of the same name (all on by default).
 //!
@@ -47,6 +47,7 @@
         feature = "postgres",
         feature = "mysql",
         feature = "sqlite",
+        feature = "duckdb",
         feature = "mongodb"
     )),
     allow(dead_code, unused_imports)
@@ -58,6 +59,7 @@ use deltos_data::{Driver, DriverKind};
 
 pub mod classify;
 pub mod ddl;
+pub mod plugins;
 mod runtime;
 pub mod sql;
 mod tunnel;
@@ -67,6 +69,8 @@ mod util;
 #[cfg(feature = "tls")]
 mod tls;
 
+#[cfg(feature = "duckdb")]
+pub mod duckdb;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
 #[cfg(feature = "mysql")]
@@ -77,7 +81,7 @@ pub mod postgres;
 pub mod sqlite;
 
 pub use tunnel::{through_tunnel, tunnel_target};
-pub use url::{kind_from_url, parse_url};
+pub use url::{file_kind, kind_from_url, parse_url};
 
 /// The driver for a kind of database, when this build includes one.
 pub fn driver(kind: DriverKind) -> Option<Arc<dyn Driver>> {
@@ -88,9 +92,25 @@ pub fn driver(kind: DriverKind) -> Option<Arc<dyn Driver>> {
         DriverKind::Mysql => Some(Arc::new(mysql::MysqlDriver)),
         #[cfg(feature = "sqlite")]
         DriverKind::Sqlite => Some(Arc::new(sqlite::SqliteDriver)),
+        #[cfg(feature = "duckdb")]
+        DriverKind::Duckdb => Some(Arc::new(duckdb::DuckdbDriver)),
         #[cfg(feature = "mongodb")]
         DriverKind::Mongodb => Some(Arc::new(mongodb::MongoDriver)),
         _ => None,
+    }
+}
+
+/// The driver that opens `config`: the built-in one for its kind, or for
+/// [`DriverKind::Plugin`] the plugin driver registered under [`ConnectionConfig::plugin`].
+///
+/// [`ConnectionConfig::plugin`]: deltos_data::ConnectionConfig::plugin
+pub fn driver_for(
+    kind: DriverKind,
+    config: &deltos_data::ConnectionConfig,
+) -> Option<Arc<dyn Driver>> {
+    match kind {
+        DriverKind::Plugin => config.plugin.as_deref().and_then(plugins::get),
+        kind => driver(kind),
     }
 }
 
@@ -117,6 +137,10 @@ mod tests {
         assert_eq!(
             kinds.contains(&DriverKind::Sqlite),
             cfg!(feature = "sqlite")
+        );
+        assert_eq!(
+            kinds.contains(&DriverKind::Duckdb),
+            cfg!(feature = "duckdb")
         );
         assert_eq!(
             kinds.contains(&DriverKind::Mongodb),

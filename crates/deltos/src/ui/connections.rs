@@ -320,6 +320,7 @@ impl ConnectionsPanel {
             DriverKind::Postgres => ("5432", "postgres", "postgres"),
             DriverKind::Mysql => ("3306", "root", "optional"),
             DriverKind::Sqlite => ("", "", "/path/to/file.db"),
+            DriverKind::Duckdb => ("", "", "file.duckdb, data.parquet, a folder, or empty"),
             DriverKind::Mongodb => ("27017", "optional", "admin"),
             DriverKind::Mssql => ("1433", "sa", "master"),
             _ => ("", "", ""),
@@ -503,10 +504,11 @@ impl ConnectionsPanel {
         let f = &self.form;
         let (url, host, database) = (text(&f.url), text(&f.host), text(&f.database));
         match f.kind {
-            DriverKind::Sqlite if !database.is_empty() => database
+            kind if kind.is_file() && !database.is_empty() => database
+                .trim_end_matches(['/', '\\'])
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or("SQLite")
+                .unwrap_or(kind.label())
                 .to_owned(),
             _ if f.ssh_enabled && !text(&f.ssh_host).is_empty() && !database.is_empty() => {
                 format!("{database} on {}", text(&f.ssh_host))
@@ -544,7 +546,7 @@ impl ConnectionsPanel {
                     .map_err(|_| format!("“{p}” is not an SSH port number."))?,
             ),
         };
-        let tunnel = f.ssh_enabled && f.kind != DriverKind::Sqlite;
+        let tunnel = f.ssh_enabled && !f.kind.is_file();
         if tunnel && text(&f.ssh_host).is_empty() {
             return Err("Give the SSH host, or turn the SSH tunnel off.".into());
         }
@@ -575,6 +577,10 @@ impl ConnectionsPanel {
             Some(Selected::Saved(id)) => id.clone(),
             _ => settings.new_connection_id(&name),
         };
+        // The form has no field for it; an edited plugin connection keeps its own.
+        let plugin = settings
+            .connection(&id)
+            .and_then(|c| c.config.plugin.clone());
         Ok(SavedConnection {
             id,
             name,
@@ -598,6 +604,7 @@ impl ConnectionsPanel {
                     secret: (!ssh_secret.is_empty() && f.ssh_auth != SshAuth::Agent)
                         .then_some(ssh_secret),
                 },
+                plugin,
             },
             tag: f.tag,
             save_password: f.save_password,
@@ -727,7 +734,7 @@ impl ConnectionsPanel {
             .iter()
             .map(|c| {
                 let target = c.config.url.clone().unwrap_or_else(|| match c.kind {
-                    DriverKind::Sqlite => c.config.database.clone(),
+                    kind if kind.is_file() => c.config.database.clone(),
                     _ => format!(
                         "{}{}{}",
                         if c.config.host.is_empty() {
@@ -744,7 +751,7 @@ impl ConnectionsPanel {
                     ),
                 });
                 // Through a tunnel the host is on the SSH server, so name the server.
-                let target = if c.config.ssh.enabled && c.kind != DriverKind::Sqlite {
+                let target = if c.config.ssh.enabled && !c.kind.is_file() {
                     match c.config.database.as_str() {
                         "" => format!("via SSH {}", c.config.ssh.host),
                         db => format!("{db} via SSH {}", c.config.ssh.host),
@@ -764,7 +771,7 @@ impl ConnectionsPanel {
         // Connections opened from a link, until they are saved.
         entries.extend(s.unsaved.iter().map(|u| {
             let target = match u.kind {
-                DriverKind::Sqlite => u.config.database.clone(),
+                kind if kind.is_file() => u.config.database.clone(),
                 _ => format!(
                     "{}{}",
                     u.config.host,
@@ -1182,7 +1189,7 @@ impl ConnectionsPanel {
         }
         let kind_tiles = self.kind_tiles(t, cx);
         let f = &self.form;
-        let sqlite = f.kind == DriverKind::Sqlite;
+        let file = f.kind.is_file();
         let mongo = f.kind == DriverKind::Mongodb;
         let mongo_srv = f.mongo_srv;
         let row = |label: &'static str, content: AnyElement| {
@@ -1300,7 +1307,7 @@ impl ConnectionsPanel {
                 .child(note(text, c))
                 .children(hint.map(|h| note(h.into(), t.text_muted)))
         });
-        let tunnel = f.ssh_enabled && !sqlite;
+        let tunnel = f.ssh_enabled && !file;
         let ssh_section = self.ssh_section(t, window, cx);
         let f = &self.form;
         let saved_id = match &selected {
@@ -1433,7 +1440,7 @@ impl ConnectionsPanel {
                     .child(div().h(px(1.)).bg(t.border).my(px(4.)))
                     .child(row("URL", field(&f.url, t, window, cx).into_any_element()))
                     .children(self.notice.clone().map(|n| row("", note(n, t.text_faint))))
-                    .when(!sqlite, |el| {
+                    .when(!file, |el| {
                         el.child(row(
                             if tunnel { "Host via SSH" } else { "Host" },
                             div()
@@ -1487,10 +1494,10 @@ impl ConnectionsPanel {
                         ))
                     })
                     .child(row(
-                        if sqlite { "File" } else { "Database" },
+                        if file { "File" } else { "Database" },
                         field(&f.database, t, window, cx).into_any_element(),
                     ))
-                    .when(!sqlite, |el| {
+                    .when(!file, |el| {
                         el.child(row("TLS", div().flex().child(tls).into_any_element()))
                     })
                     .when(mongo, |el| {
@@ -1532,7 +1539,7 @@ impl ConnectionsPanel {
                             field(&f.mongo_ca_file, t, window, cx).into_any_element(),
                         ))
                     })
-                    .when(!sqlite, |el| el.child(ssh_section))
+                    .when(!file, |el| el.child(ssh_section))
                     .when(saved_id.is_some() && !unsaved, |el| {
                         el.child(row(
                             "",
@@ -1642,7 +1649,7 @@ fn split_host_port(text: &str) -> Option<(String, u16)> {
 
 /// Whether the form's fields hold everything in `url`, so it can be split and dropped.
 fn url_fits_fields(kind: DriverKind, url: &str, config: &ConnectionConfig) -> bool {
-    if kind == DriverKind::Sqlite {
+    if kind.is_file() {
         return config.options.is_empty();
     }
     let lower = url.to_ascii_lowercase();
@@ -1685,7 +1692,7 @@ fn split_options(
 /// A URL for display, with any password left out.
 fn describe_url(url: &str) -> String {
     match deltos_drivers::parse_url(url) {
-        Ok((DriverKind::Sqlite, config)) => format!("SQLite · {}", config.database),
+        Ok((kind, config)) if kind.is_file() => format!("{} · {}", kind.label(), config.database),
         Ok((kind, config)) => {
             let mut out = format!("{} · ", short_label(kind));
             if !config.user.is_empty() {

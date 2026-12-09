@@ -62,13 +62,19 @@ pub enum DriverKind {
     Redis,
     Clickhouse,
     Mssql,
+    Duckdb,
+    /// A driver loaded at run time; [`ConnectionConfig::plugin`] names which.
+    Plugin,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 8] = [
+    /// The built-in kinds. [`DriverKind::Plugin`] is left out: each plugin is its own
+    /// kind of database, listed by the plugin registry.
+    pub const ALL: [DriverKind; 9] = [
         DriverKind::Postgres,
         DriverKind::Mysql,
         DriverKind::Sqlite,
+        DriverKind::Duckdb,
         DriverKind::Mongodb,
         DriverKind::Cassandra,
         DriverKind::Redis,
@@ -82,10 +88,12 @@ impl DriverKind {
             DriverKind::Mysql => "MySQL / MariaDB",
             DriverKind::Sqlite => "SQLite",
             DriverKind::Mongodb => "MongoDB",
-            DriverKind::Cassandra => "Cassandra",
+            DriverKind::Cassandra => "Cassandra / ScyllaDB",
             DriverKind::Redis => "Redis",
             DriverKind::Clickhouse => "ClickHouse",
             DriverKind::Mssql => "SQL Server",
+            DriverKind::Duckdb => "DuckDB",
+            DriverKind::Plugin => "Plugin",
         }
     }
 
@@ -93,13 +101,25 @@ impl DriverKind {
         match self {
             DriverKind::Postgres => Some(5432),
             DriverKind::Mysql => Some(3306),
-            DriverKind::Sqlite => None,
+            DriverKind::Sqlite | DriverKind::Duckdb | DriverKind::Plugin => None,
             DriverKind::Mongodb => Some(27017),
             DriverKind::Cassandra => Some(9042),
             DriverKind::Redis => Some(6379),
-            DriverKind::Clickhouse => Some(9000),
+            // The HTTP interface, which is what the driver speaks.
+            DriverKind::Clickhouse => Some(8123),
             DriverKind::Mssql => Some(1433),
         }
+    }
+
+    /// Whether the kind opens a file on this computer rather than a server, so it has no
+    /// host, password or SSH tunnel.
+    pub fn is_file(self) -> bool {
+        matches!(self, DriverKind::Sqlite | DriverKind::Duckdb)
+    }
+
+    /// Whether the kind stores values by key rather than in tables.
+    pub fn is_key_value(self) -> bool {
+        matches!(self, DriverKind::Redis)
     }
 
     /// Whether the kind stores documents rather than rows of fixed columns.
@@ -149,6 +169,9 @@ pub struct ConnectionConfig {
     /// An SSH tunnel to reach the server through. When it is on, `host` and `port` are the
     /// address as seen from the SSH server.
     pub ssh: SshTunnel,
+    /// For [`DriverKind::Plugin`], the id of the plugin driver that opens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 /// How to sign in to an SSH server.

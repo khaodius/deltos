@@ -959,7 +959,7 @@ pub async fn open_on_runtime(
     config: ConnectionConfig,
     ask: deltos_ssh::AskHostKey,
 ) -> Result<Opened, String> {
-    let tunneled = config.ssh.enabled && kind != DriverKind::Sqlite;
+    let tunneled = config.ssh.enabled && !kind.is_file();
     if !tunneled {
         let conn = connect_on_runtime(kind, &config).await?;
         return Ok(Opened {
@@ -1014,11 +1014,12 @@ async fn connect_on_runtime(
     kind: DriverKind,
     config: &ConnectionConfig,
 ) -> Result<Arc<dyn Connection>, String> {
-    let Some(driver) = deltos_drivers::driver(kind) else {
-        return Err(format!(
-            "{} is not supported in this build yet.",
-            kind.label()
-        ));
+    let Some(driver) = deltos_drivers::driver_for(kind, config) else {
+        return Err(match (kind, config.plugin.as_deref()) {
+            (DriverKind::Plugin, Some(id)) => format!("The plugin {id} is not installed."),
+            (DriverKind::Plugin, None) => "This connection names no plugin.".to_owned(),
+            _ => format!("{} is not supported in this build yet.", kind.label()),
+        });
     };
     // Not every driver bounds its own connect: a firewall that drops packets would
     // otherwise keep the attempt open for minutes.

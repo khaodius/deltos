@@ -37,7 +37,8 @@ pub fn from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<S
 pub fn parse(arg: &str, cwd: &Path) -> Result<Link, String> {
     let arg = arg.trim();
     if let Some(path) = file_url_path(arg) {
-        return Ok(sqlite(path, cwd));
+        let kind = deltos_drivers::file_kind(&path.to_string_lossy()).unwrap_or(DriverKind::Sqlite);
+        return Ok(file(kind, path, cwd));
     }
     let Some(known) = deltos_drivers::kind_from_url(arg) else {
         return Err(format!(
@@ -48,8 +49,12 @@ pub fn parse(arg: &str, cwd: &Path) -> Result<Link, String> {
     // The parser's message quotes the URL, password and all.
     let (kind, mut config) = deltos_drivers::parse_url(arg)
         .map_err(|_| format!("The {} link is not a valid connection URL.", known.label()))?;
-    if kind == DriverKind::Sqlite {
-        return Ok(sqlite(PathBuf::from(windows_drive(&config.database)), cwd));
+    if kind.is_file() {
+        return Ok(file(
+            kind,
+            PathBuf::from(windows_drive(&config.database)),
+            cwd,
+        ));
     }
     if config.host.is_empty() {
         return Err(format!("“{}” has no host.", without_password(arg)));
@@ -70,9 +75,11 @@ pub fn parse(arg: &str, cwd: &Path) -> Result<Link, String> {
     Ok(Link { kind, config, name })
 }
 
-fn sqlite(path: PathBuf, cwd: &Path) -> Link {
-    let memory = path.as_os_str() == ":memory:";
-    let path = if path.is_relative() && !memory {
+fn file(kind: DriverKind, path: PathBuf, cwd: &Path) -> Link {
+    // An in-memory database or a file on a web server has no place on this computer.
+    let text = path.to_string_lossy();
+    let in_place = text.is_empty() || text == ":memory:" || text.contains("://");
+    let path = if path.is_relative() && !in_place {
         cwd.join(path)
     } else {
         path
@@ -80,9 +87,9 @@ fn sqlite(path: PathBuf, cwd: &Path) -> Link {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "SQLite".into());
+        .unwrap_or_else(|| kind.label().into());
     Link {
-        kind: DriverKind::Sqlite,
+        kind,
         config: ConnectionConfig {
             database: path.to_string_lossy().into_owned(),
             ..ConnectionConfig::default()
@@ -209,7 +216,7 @@ pub fn find_saved<'a>(link: &Link, saved: &'a [SavedConnection]) -> Option<&'a S
     let candidates = saved
         .iter()
         .filter(|s| s.kind == link.kind && !s.config.ssh.enabled);
-    if link.kind == DriverKind::Sqlite {
+    if link.kind.is_file() {
         let want = canonical(&link.config.database);
         return candidates
             .into_iter()

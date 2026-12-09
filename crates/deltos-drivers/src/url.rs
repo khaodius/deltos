@@ -8,8 +8,9 @@ use deltos_data::{ConnectionConfig, DriverKind, Error, Result, TlsMode};
 use percent_encoding::percent_decode_str;
 
 /// The database kind a URL or path is for: `postgres://`, `postgresql://`, `mysql://`,
-/// `mariadb://`, `mongodb://`, `mongodb+srv://`, `sqlite://`, `file:` or a path to a
-/// `.db`, `.sqlite` or `.sqlite3` file.
+/// `mariadb://`, `mongodb://`, `mongodb+srv://`, `sqlite://`, `duckdb://`, `file:` or a
+/// path to a `.db`, `.sqlite` or `.sqlite3` file (SQLite), or to a `.duckdb` file or a
+/// CSV, Parquet or JSON data file (DuckDB).
 pub fn kind_from_url(url: &str) -> Option<DriverKind> {
     let url = url.trim();
     let scheme = url
@@ -22,14 +23,28 @@ pub fn kind_from_url(url: &str) -> Option<DriverKind> {
         "postgres" | "postgresql" => Some(DriverKind::Postgres),
         "mysql" | "mariadb" => Some(DriverKind::Mysql),
         "mongodb" | "mongodb+srv" => Some(DriverKind::Mongodb),
-        "sqlite" | "sqlite3" | "file" => Some(DriverKind::Sqlite),
-        _ => {
-            let lower = url.to_ascii_lowercase();
-            [".db", ".sqlite", ".sqlite3", ".db3"]
-                .iter()
-                .any(|ext| lower.ends_with(ext))
-                .then_some(DriverKind::Sqlite)
-        }
+        "sqlite" | "sqlite3" => Some(DriverKind::Sqlite),
+        "duckdb" => Some(DriverKind::Duckdb),
+        _ => file_kind(url).or((scheme == "file").then_some(DriverKind::Sqlite)),
+    }
+}
+
+/// The kind that opens a file, from its extension.
+pub fn file_kind(path: &str) -> Option<DriverKind> {
+    let lower = path.trim().to_ascii_lowercase();
+    let lower = lower
+        .strip_suffix(".gz")
+        .or_else(|| lower.strip_suffix(".zst"))
+        .unwrap_or(&lower);
+    let ends = |exts: &[&str]| exts.iter().any(|ext| lower.ends_with(ext));
+    if ends(&[".db", ".sqlite", ".sqlite3", ".db3"]) {
+        Some(DriverKind::Sqlite)
+    } else if ends(&[
+        ".duckdb", ".ddb", ".csv", ".tsv", ".parquet", ".json", ".jsonl", ".ndjson",
+    ]) {
+        Some(DriverKind::Duckdb)
+    } else {
+        None
     }
 }
 
@@ -44,8 +59,11 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, ConnectionConfig)> {
         url: Some(url.to_string()),
         ..Default::default()
     };
-    if kind == DriverKind::Sqlite {
-        config.database = sqlite_path(url).to_string();
+    if kind.is_file() {
+        config.database = match kind {
+            DriverKind::Duckdb => duckdb_path(url),
+            _ => sqlite_path(url).to_string(),
+        };
         return Ok((kind, config));
     }
     let Some((_, rest)) = url.split_once("://") else {
@@ -115,6 +133,38 @@ pub(crate) fn sqlite_path(url: &str) -> &str {
     url
 }
 
+/// The file path in a DuckDB URL (`duckdb://`, `duckdb:` or `file://`), or the text
+/// itself when it is a plain path. A `file://` URL is decoded the way a file manager
+/// writes it: `file:///C:/data/My%20file.parquet` is `C:/data/My file.parquet`.
+pub(crate) fn duckdb_path(url: &str) -> String {
+    let url = url.trim();
+    for prefix in ["duckdb://", "duckdb:"] {
+        if let Some(head) = url.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return url[prefix.len()..].to_string();
+        }
+    }
+    if let Some(head) = url.get(..7)
+        && head.eq_ignore_ascii_case("file://")
+    {
+        let rest = &url[7..];
+        let rest = rest
+            .strip_prefix("localhost")
+            .filter(|r| r.starts_with('/'))
+            .unwrap_or(rest);
+        let decoded = decode(rest);
+        let bytes = decoded.as_bytes();
+        // `/C:/...` is a Windows drive.
+        if bytes.len() > 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+        {
+            return decoded[1..].to_string();
+        }
+        return decoded;
+    }
+    url.to_string()
+}
+
 fn split_host_port(text: &str) -> (&str, Option<u16>) {
     if let Some(rest) = text.strip_prefix('[') {
         // [::1]:5432
@@ -148,6 +198,26 @@ mod tests {
             Some(DriverKind::Sqlite)
         );
         assert_eq!(kind_from_url("C:\\data\\app.db"), Some(DriverKind::Sqlite));
+        assert_eq!(
+            kind_from_url("duckdb:///x.duckdb"),
+            Some(DriverKind::Duckdb)
+        );
+        assert_eq!(
+            kind_from_url("/data/sales.parquet"),
+            Some(DriverKind::Duckdb)
+        );
+        assert_eq!(kind_from_url("events.csv.gz"), Some(DriverKind::Duckdb));
+        assert_eq!(
+            kind_from_url("file:///tmp/a.duckdb"),
+            Some(DriverKind::Duckdb)
+        );
+        assert_eq!(kind_from_url("file:///tmp/a.bin"), Some(DriverKind::Sqlite));
+        assert_eq!(
+            duckdb_path("file:///C:/data/My%20file.parquet"),
+            "C:/data/My file.parquet"
+        );
+        assert_eq!(duckdb_path("file://localhost/tmp/a.csv"), "/tmp/a.csv");
+        assert_eq!(duckdb_path("duckdb://"), "");
         assert_eq!(kind_from_url("http://example.com"), None);
     }
 

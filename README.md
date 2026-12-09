@@ -1,6 +1,6 @@
 # Deltos
 
-A native database client for PostgreSQL, MySQL, MariaDB, SQLite and MongoDB, on Windows and Linux.
+A native database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB and MongoDB, on Windows and Linux.
 
 [![CI](https://github.com/khaodius/deltos/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/khaodius/deltos/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/khaodius/deltos?display_name=tag&sort=semver)](https://github.com/khaodius/deltos/releases/latest)
@@ -24,7 +24,12 @@ table you open. There is no browser engine inside it.
 | PostgreSQL         | yes               | yes       | SQL          | yes                    |
 | MySQL and MariaDB  | yes               | yes       | SQL          | yes                    |
 | SQLite             | yes               | yes       | SQL          | yes                    |
+| DuckDB             | yes               | yes       | SQL          | yes                    |
 | MongoDB            | yes               | yes       | Shell syntax | yes                    |
+
+DuckDB also opens data files on their own: a CSV, TSV, Parquet or JSON file, a glob such as
+`logs/*.parquet`, or a folder of them, each shown as a view and read in place, never loaded
+whole. Leave the path empty for a scratch in-memory database.
 
 Cassandra, Redis, ClickHouse and SQL Server are next. Every driver implements the same
 contract in [`deltos-data`](crates/deltos-data), so the table view, editor and shortcuts work
@@ -142,8 +147,8 @@ disconnect. No OpenSSH client is needed, and a test says whether SSH or the data
 
 Connections can be imported from DBeaver, DataGrip and TablePlus from the connection list's
 menu; passwords are asked for on first connect. `deltos postgres://user@host/db`, or any
-`mysql://`, `mariadb://`, `mongodb://` or `sqlite:///` link or SQLite file, opens that
-connection directly.
+`mysql://`, `mariadb://`, `mongodb://`, `sqlite:///` or `duckdb:///` link, SQLite or DuckDB
+file, or CSV, Parquet or JSON file, opens that connection directly.
 
 ## Query editor
 

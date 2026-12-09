@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use deltos_data::DriverKind;
 use deltos_settings::Settings;
 use gpui::{App, Entity, Global};
 
@@ -40,7 +39,7 @@ pub fn reconnectable(settings: &Settings) -> Vec<String> {
         let ok = id == DEMO_ID
             || settings
                 .connection(id)
-                .is_some_and(|c| c.save_password || c.kind == DriverKind::Sqlite);
+                .is_some_and(|c| c.save_password || c.kind.is_file());
         if ok {
             out.push(id.clone());
         }
@@ -168,6 +167,7 @@ fn keep_active(state: &Entity<AppState>, ids: Vec<String>, active: String, cx: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deltos_data::DriverKind;
     use deltos_settings::SavedConnection;
 
     fn saved(id: &str, kind: DriverKind, save_password: bool) -> SavedConnection {

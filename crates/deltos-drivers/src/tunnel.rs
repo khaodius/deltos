@@ -10,10 +10,11 @@ use deltos_data::{ConnectionConfig, DriverKind, Error, Result};
 /// (127.0.0.1 when empty) and port (the driver's default when empty). A URL, when there
 /// is one, names the address instead.
 pub fn tunnel_target(kind: DriverKind, config: &ConnectionConfig) -> Result<(String, u16)> {
-    if kind == DriverKind::Sqlite {
-        return Err(Error::Connect(
-            "an SSH tunnel does not apply to SQLite, which opens a local file".into(),
-        ));
+    if kind.is_file() {
+        return Err(Error::Connect(format!(
+            "an SSH tunnel does not apply to {}, which opens a local file",
+            kind.label()
+        )));
     }
     let (host, port) = match url_authority(config)? {
         Some((host, port)) => (host, port.or(config.port)),

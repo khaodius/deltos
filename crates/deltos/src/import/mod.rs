@@ -287,7 +287,7 @@ pub(crate) fn from_jdbc(url: &str) -> Option<(DriverKind, ConnectionConfig)> {
         ));
     }
     let (kind, mut config) = deltos_drivers::parse_url(rest).ok()?;
-    if kind == DriverKind::Sqlite {
+    if kind.is_file() {
         return None;
     }
     config.url = None;
@@ -315,7 +315,7 @@ pub(crate) fn tag_named(name: &str) -> ConnectionTag {
 }
 
 /// What a connection reaches, for telling duplicates apart: the kind, then the file of a
-/// SQLite database, or the host, port, database and user of a server.
+/// SQLite or DuckDB database, or the host, port, database and user of a server.
 fn target(c: &SavedConnection) -> (DriverKind, String, Option<u16>, String, String, String) {
     let mut config = c.config.clone();
     if let Some(url) = &c.config.url
@@ -328,7 +328,7 @@ fn target(c: &SavedConnection) -> (DriverKind, String, Option<u16>, String, Stri
     } else {
         String::new()
     };
-    if c.kind == DriverKind::Sqlite {
+    if c.kind.is_file() {
         return (
             c.kind,
             String::new(),
