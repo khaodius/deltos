@@ -169,7 +169,7 @@ impl ImportView {
             error,
             locked: None,
         });
-        self.add_rows(group, imported, cx);
+        self.add_rows(group, imported, true, cx);
     }
 
     /// Lists a Deltos connection file, locked until its passphrase is typed.
@@ -216,6 +216,19 @@ impl ImportView {
         if locked.opening {
             return;
         }
+        // One file at a time: each takes a moment and much memory to open.
+        let busy = self
+            .groups
+            .iter()
+            .any(|g| g.locked.as_ref().is_some_and(|l| l.opening));
+        let Some(locked) = self.groups.get_mut(g).and_then(|g| g.locked.as_mut()) else {
+            return;
+        };
+        if busy {
+            locked.error = Some("Another file is being opened.".into());
+            cx.notify();
+            return;
+        }
         let passphrase = zeroize::Zeroizing::new(locked.passphrase.read(cx).text().to_owned());
         if passphrase.is_empty() {
             return;
@@ -236,7 +249,7 @@ impl ImportView {
                 match result {
                     Ok(imported) => {
                         group.locked = None;
-                        this.add_rows(g, imported, cx);
+                        this.add_rows(g, imported, false, cx);
                     }
                     Err(e) => {
                         if let Some(locked) = group.locked.as_mut() {
@@ -256,28 +269,50 @@ impl ImportView {
         cx.notify();
     }
 
-    fn add_rows(&mut self, group: usize, imported: Vec<Imported>, cx: &mut Context<Self>) {
+    /// Lists `imported` under `group`. With `strict`, a connection to a server already
+    /// saved or listed cannot be picked; a Deltos file's connections may be, since two of
+    /// them can differ only in settings or carry a password the saved one lacks, so they
+    /// start unticked with a note instead.
+    fn add_rows(
+        &mut self,
+        group: usize,
+        imported: Vec<Imported>,
+        strict: bool,
+        cx: &mut Context<Self>,
+    ) {
         let saved = self.state.read(cx).settings.connections.clone();
-        for imported in imported {
-            let listed: Vec<SavedConnection> = self
-                .rows
-                .iter()
-                .filter(|r| r.skip.is_none())
-                .map(|r| r.imported.saved.clone())
-                .collect();
-            let skip = if let Some(why) = &imported.unsupported {
-                Some(why.clone())
-            } else if import::is_duplicate(&imported.saved, &saved) {
-                Some("Already saved".to_owned())
+        let mut listed: Vec<SavedConnection> = self
+            .rows
+            .iter()
+            .filter(|r| r.skip.is_none())
+            .map(|r| r.imported.saved.clone())
+            .collect();
+        for mut imported in imported {
+            let same = if import::is_duplicate(&imported.saved, &saved) {
+                Some("Already saved")
             } else if import::is_duplicate(&imported.saved, &listed) {
-                Some("Listed above".to_owned())
+                Some("Listed above")
             } else {
                 None
             };
+            let (skip, checked) = match (&imported.unsupported, same) {
+                (Some(why), _) => (Some(why.clone()), false),
+                (None, Some(why)) if strict => (Some(why.to_owned()), false),
+                (None, Some(why)) => {
+                    imported
+                        .notes
+                        .push(format!("{why}: adding it makes a second connection"));
+                    (None, false)
+                }
+                (None, None) => (None, true),
+            };
+            if skip.is_none() {
+                listed.push(imported.saved.clone());
+            }
             self.rows.push(Row {
                 group,
                 imported,
-                checked: skip.is_none(),
+                checked,
                 skip,
             });
         }

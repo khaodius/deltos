@@ -95,20 +95,26 @@ impl VaultExportView {
             .collect();
         let with_passwords = self.with_passwords;
         let passphrase = Zeroizing::new(self.passphrase.read(cx).text().to_owned());
+        // Busy from the dialog on, so a second click opens no second dialog.
+        self.working = true;
+        self.error = None;
+        cx.notify();
         let answer = cx.prompt_for_new_path(
             &default_dir(),
             Some(&format!("connections.{}", vault::EXTENSION)),
         );
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = answer.await else {
+                this.update(cx, |this, cx| {
+                    this.working = false;
+                    cx.notify();
+                })
+                .ok();
                 return;
             };
             let target = path.clone();
             // The keychain may block or prompt, and the key derivation takes a moment.
-            let Ok(job) = this.update(cx, |this, cx| {
-                this.working = true;
-                this.error = None;
-                cx.notify();
+            let Ok(job) = this.update(cx, |_, cx| {
                 cx.global::<Net>().run_blocking(move || {
                     write_vault(&picked, with_passwords, &passphrase, &target)
                 })
@@ -203,7 +209,9 @@ fn write_vault(
     use deltos_settings::secrets;
     let mut entries = Vec::with_capacity(picked.len());
     for c in picked {
-        let (password, ssh_secret) = if with_passwords && c.save_password {
+        // A connection that asks for its password each time has none to give.
+        let secrets_go = with_passwords && c.save_password;
+        let (password, ssh_secret) = if secrets_go {
             (
                 secrets::password(&c.id)
                     .map_err(|e| format!("could not read {}'s password: {e}", c.name))?,
@@ -216,9 +224,13 @@ fn write_vault(
         let mut connection = c.clone();
         connection.config.password = None;
         connection.config.ssh.secret = None;
-        if !with_passwords && connection.config.url.is_some() {
-            // A URL may carry a password of its own.
+        if !secrets_go {
+            // A URL and the driver options may carry a password of their own.
             connection.config.url = connection.config.url.as_deref().map(strip_url_password);
+            connection
+                .config
+                .options
+                .retain(|(k, _)| !is_secret_option(k));
         }
         entries.push(VaultEntry {
             connection,
@@ -231,39 +243,93 @@ fn write_vault(
         .map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
-/// `scheme://user:secret@host/...` without the secret.
+/// Driver options that hold a secret, by name.
+fn is_secret_option(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    ["password", "passwd", "pwd", "secret", "token", "passphrase"]
+        .iter()
+        .any(|s| k.contains(s))
+}
+
+/// `scheme://user:secret@host/...?password=secret` without the secrets. The URL is split
+/// as the drivers read it (`deltos_drivers::url`): the query at the first `?`, then the
+/// authority at the first `/`. `#` is part of a password there, not a fragment.
 fn strip_url_password(url: &str) -> String {
-    let Some(scheme_end) = url.find("://").map(|i| i + 3) else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
-    let rest = &url[scheme_end..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let Some(at) = authority.rfind('@') else {
-        return url.to_owned();
+    let (rest, query) = match rest.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (rest, None),
     };
-    let userinfo = &authority[..at];
-    let user = userinfo.split(':').next().unwrap_or("");
-    format!("{}{}{}", &url[..scheme_end], user, &rest[at..])
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, hosts)) => {
+            let user = userinfo.split(':').next().unwrap_or("");
+            format!("{user}@{hosts}")
+        }
+        None => authority.to_owned(),
+    };
+    let mut out = format!("{scheme}://{authority}");
+    if let Some(p) = path {
+        out.push('/');
+        out.push_str(p);
+    }
+    if let Some(q) = query {
+        let kept: Vec<&str> = q
+            .split('&')
+            .filter(|pair| !is_secret_option(pair.split('=').next().unwrap_or("")))
+            .collect();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    out
+}
+
+/// Writes `bytes` to a new file beside `path`, readable only by its owner where the system
+/// has such permissions, then moves it over `path`: an old export is replaced whole or
+/// not at all, and never keeps looser permissions.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "connections".into());
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = write_new(&temp, bytes).and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        std::fs::remove_file(&temp).ok();
+    }
+    result
 }
 
 #[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }
 
+/// On Windows the file takes its folder's permissions; its content is encrypted.
 #[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 impl Render for VaultExportView {
@@ -343,11 +409,14 @@ impl Render for VaultExportView {
                             .gap(px(8.))
                             .child(div().flex_1())
                             .child(
-                                button("vault-cancel", "Cancel", ButtonStyle::Ghost, &t).on_click(
-                                    cx.listener(|_, _, _, cx| {
-                                        cx.emit(VaultExportEvent::Close { wrote: None })
-                                    }),
-                                ),
+                                button("vault-cancel", "Cancel", ButtonStyle::Ghost, &t)
+                                    .when(self.working, |el| el.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        // A write under way finishes and says so.
+                                        if !this.working {
+                                            cx.emit(VaultExportEvent::Close { wrote: None })
+                                        }
+                                    })),
                             )
                             .child(
                                 button(
@@ -376,6 +445,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writes_privately_and_replaces_whole() {
+        let dir = std::env::temp_dir().join(format!("deltos-vexp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.deltosvault");
+        std::fs::write(&path, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn strips_passwords_from_urls() {
         assert_eq!(
             strip_url_password("postgres://app:s3cret@db:5432/shop"),
@@ -390,6 +482,17 @@ mod tests {
             "postgres://db/shop"
         );
         assert_eq!(strip_url_password("not a url"), "not a url");
+        // `#` belongs to the password, as the drivers read it.
+        assert_eq!(
+            strip_url_password("postgres://u:pa#ss@host/db"),
+            "postgres://u@host/db"
+        );
+        // Passwords in the query go too.
+        assert_eq!(
+            strip_url_password("mysql://h/db?user=a&password=s&ssl-mode=required"),
+            "mysql://h/db?user=a&ssl-mode=required"
+        );
+        assert_eq!(strip_url_password("mysql://h/db?pwd=s"), "mysql://h/db");
         // An @ in the path is not the authority's.
         assert_eq!(
             strip_url_password("sqlite:///home/a@b/db"),

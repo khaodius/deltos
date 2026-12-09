@@ -13,6 +13,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::SavedConnection;
@@ -29,10 +30,11 @@ const M_COST: u32 = 64 * 1024;
 const T_COST: u32 = 3;
 const P_COST: u32 = 1;
 
-/// The most a file may ask for when it is read: 1 GiB of memory, 16 passes, 8 lanes.
-const MAX_M_COST: u32 = 1024 * 1024;
-const MAX_T_COST: u32 = 16;
-const MAX_P_COST: u32 = 8;
+/// The most a file may ask for when it is read: 256 MiB of memory, 8 passes, 4 lanes. A
+/// hostile file can cost a few seconds, never the machine.
+const MAX_M_COST: u32 = 256 * 1024;
+const MAX_T_COST: u32 = 8;
+const MAX_P_COST: u32 = 4;
 /// Files bigger than this are not vaults.
 pub const MAX_FILE: usize = 16 * 1024 * 1024;
 /// The shortest passphrase a new file accepts.
@@ -57,13 +59,24 @@ pub enum VaultError {
 }
 
 /// One connection in a vault, with the secrets the keychain holds for it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultEntry {
     pub connection: SavedConnection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_secret: Option<String>,
+}
+
+/// Shows whether secrets are there, never what they are.
+impl std::fmt::Debug for VaultEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultEntry")
+            .field("connection", &self.connection.id)
+            .field("password", &self.password.as_ref().map(|_| "…"))
+            .field("ssh_secret", &self.ssh_secret.as_ref().map(|_| "…"))
+            .finish()
+    }
 }
 
 impl Drop for VaultEntry {
@@ -128,8 +141,10 @@ fn derive_key(
 ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let params = Params::new(m, t, p, Some(32)).map_err(|e| VaultError::Crypto(e.to_string()))?;
     let mut key = Zeroizing::new([0u8; 32]);
+    // The same passphrase typed on Linux and Windows may compose accents differently.
+    let normalized = Zeroizing::new(passphrase.nfkc().collect::<String>());
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
+        .hash_password_into(normalized.as_bytes(), salt, key.as_mut())
         .map_err(|e| VaultError::Crypto(e.to_string()))?;
     Ok(key)
 }
@@ -194,9 +209,14 @@ fn seal_with(
 
 /// Whether `bytes` look like a vault file, without opening it.
 pub fn is_vault(bytes: &[u8]) -> bool {
+    let bytes = strip_bom(bytes);
     let head = &bytes[..bytes.len().min(512)];
     let head = String::from_utf8_lossy(head);
     head.trim_start().starts_with('{') && head.contains(&format!("\"{FORMAT}\""))
+}
+
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
 /// Opens a vault file with `passphrase`.
@@ -204,6 +224,7 @@ pub fn open(bytes: &[u8], passphrase: &str) -> Result<Vec<VaultEntry>, VaultErro
     if bytes.len() > MAX_FILE {
         return Err(VaultError::TooLarge);
     }
+    let bytes = strip_bom(bytes);
     let file: File = serde_json::from_slice(bytes).map_err(|_| VaultError::NotAVault)?;
     let h = &file.header;
     if h.format != FORMAT {
@@ -352,6 +373,19 @@ mod tests {
             open(&vec![b' '; MAX_FILE + 1], "x").unwrap_err(),
             VaultError::TooLarge
         );
+    }
+
+    #[test]
+    fn passphrases_are_normalized_and_boms_skipped() {
+        // "é" precomposed when sealing, decomposed when opening.
+        let text = seal_fast(&[entry("a")], "caf\u{e9} au lait");
+        assert!(open(text.as_bytes(), "cafe\u{301} au lait").is_ok());
+        let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+        with_bom.extend_from_slice(text.as_bytes());
+        assert!(is_vault(&with_bom));
+        assert!(open(&with_bom, "caf\u{e9} au lait").is_ok());
+        // Secrets never show in debug output.
+        assert!(!format!("{:?}", entry("a")).contains("s3cret"));
     }
 
     #[test]

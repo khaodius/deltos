@@ -10,8 +10,8 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-aes-gcm = "0.11"
-argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.22"
 getrandom = "0.3"
 deltos-data.workspace = true
@@ -23,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+unicode-normalization = "0.1"
 tracing.workspace = true
 zeroize = "1"
 

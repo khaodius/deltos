@@ -130,19 +130,31 @@ pub fn detect(path: &Path) -> Option<Source> {
 /// The bytes of `path` when it is a Deltos connection file (by its suffix or its first
 /// bytes), `None` when it is something else.
 pub fn read_vault(path: &Path) -> Option<Result<Vec<u8>, String>> {
+    use std::io::Read;
+
     use deltos_settings::vault;
     let named = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(vault::EXTENSION));
-    let size = std::fs::metadata(path).ok()?.len();
-    if size > vault::MAX_FILE as u64 {
-        return named.then(|| Err(format!("{} is too large", path.display())));
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if named => return Some(Err(format!("could not read {}: {e}", path.display()))),
-        Err(_) => return None,
+    let fail = |e: String| named.then_some(Err(e));
+    // Opened once, and only a regular file: a pipe or a device reports no size.
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("could not read {}: {e}", path.display())),
     };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return fail(format!("{} is not a file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = file
+        .take(vault::MAX_FILE as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        return fail(format!("could not read {}: {e}", path.display()));
+    }
+    if bytes.len() > vault::MAX_FILE {
+        return fail(format!("{} is too large", path.display()));
+    }
     (named || vault::is_vault(&bytes)).then_some(Ok(bytes))
 }
 
