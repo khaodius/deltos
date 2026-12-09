@@ -691,28 +691,47 @@ fn sqlite_never_names_a_new_index_as_its_own() {
 
 #[test]
 fn index_methods_and_partial_sqlite_indexes_differ() {
-    let pg = |method: &str| {
-        Side::pg("public").table(
+    let pg = |schema: &str, method: &str, definition: bool| {
+        Side::pg(schema).object(
             "t",
-            vec![id(), col("tags", "jsonb")],
-            vec![Index {
-                method: Some(method.into()),
-                ..index("t_tags_idx", &["tags"], false)
-            }],
-            vec![],
+            ObjectKind::Table,
+            ObjectInfo {
+                columns: vec![id(), col("tags", "jsonb")],
+                indexes: vec![
+                    pk_index("t"),
+                    Index {
+                        method: Some(method.into()),
+                        ..index("t_tags_idx", &["tags"], false)
+                    },
+                ],
+                definition: definition.then(|| {
+                    format!(
+                        "CREATE TABLE {schema}.t (\n    id integer NOT NULL\n);\n\n\
+                         CREATE INDEX t_tags_idx ON {schema}.t USING {method} (tags jsonb_path_ops) WHERE (tags IS NOT NULL);"
+                    )
+                }),
+                ..Default::default()
+            },
         )
     };
-    let diff = run(&pg("gin"), &pg("btree"));
+    let diff = run(&pg("dev", "gin", true), &pg("prod", "btree", true));
     assert!(!diff.is_same());
     assert!(
-        diff.statements
-            .iter()
-            .any(|s| s.ends_with("USING gin (\"tags\")")),
+        diff.statements.iter().any(|s| s
+            == "CREATE INDEX \"t_tags_idx\" ON \"prod\".\"t\" USING gin (tags jsonb_path_ops) WHERE (tags IS NOT NULL)"),
         "{:#?}",
         diff.statements
     );
     // Once applied, the two compare the same.
-    assert!(run(&pg("gin"), &pg("gin")).is_same());
+    assert!(run(&pg("dev", "gin", true), &pg("prod", "gin", true)).is_same());
+    // Without the statement, the target's index stays and a note says why.
+    let diff = run(&pg("dev", "gin", false), &pg("prod", "btree", false));
+    assert!(
+        !diff.statements.iter().any(|s| s.contains("DROP INDEX")),
+        "{:#?}",
+        diff.statements
+    );
+    assert!(diff.objects[0].notes.iter().any(|n| n.contains("by hand")));
 
     let side = || Side::new(DriverKind::Sqlite, vec!["main".into()]);
     let with = |sql: &str| {
@@ -876,4 +895,68 @@ fn mysql_fulltext_and_mongo_text_indexes_keep_their_kind() {
     );
     assert!(run(&mysql(Some("FULLTEXT")), &mysql(Some("FULLTEXT"))).is_same());
     assert!(run(&mysql(Some("BTREE")), &mysql(Some("BTREE"))).is_same());
+}
+
+#[test]
+fn postgres_generated_columns_are_not_written_as_defaults() {
+    let source = Side::pg("public").object(
+        "t",
+        ObjectKind::Table,
+        ObjectInfo {
+            columns: vec![
+                id(),
+                col("a", "integer"),
+                Column {
+                    default: Some("(a * 2)".into()),
+                    ..col("b", "integer")
+                },
+            ],
+            indexes: vec![pk_index("t")],
+            definition: Some(
+                "CREATE TABLE public.t (\n    id integer NOT NULL,\n    a integer,\n    b integer GENERATED ALWAYS AS ((a * 2)) STORED\n);"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    let diff = run(&source, &Side::pg("public"));
+    assert!(diff.statements.is_empty(), "{:#?}", diff.statements);
+    assert!(diff.objects[0].notes[0].contains("generated columns"));
+    assert_eq!(
+        postgres_generated("    \"we\"\"ird\" int GENERATED ALWAYS AS (1) STORED,"),
+        ["we\"ird".to_string()].into_iter().collect()
+    );
+}
+
+#[test]
+fn mongo_text_indexes_over_several_keys_are_left_to_the_person() {
+    let mongo = |method: Option<&str>, columns: &[&str]| {
+        let mut side = Side::new(DriverKind::Mongodb, vec!["app".into()]);
+        side.snapshot.objects.push(SnapshotObject {
+            object: ObjectRef {
+                namespace: vec!["app".into()],
+                name: "c".into(),
+                kind: ObjectKind::Collection,
+            },
+            info: ObjectInfo {
+                indexes: method
+                    .map(|m| Index {
+                        method: Some(m.into()),
+                        ..index("c_idx", columns, false)
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        });
+        side
+    };
+    let diff = run(&mongo(Some("text"), &["_fts", "_ftsx"]), &mongo(None, &[]));
+    assert!(diff.statements.is_empty(), "{:#?}", diff.statements);
+    let diff = run(&mongo(Some("2dsphere"), &["loc"]), &mongo(None, &[]));
+    assert!(
+        diff.statements[0].contains("key: {\"loc\": \"2dsphere\"}"),
+        "{:#?}",
+        diff.statements
+    );
 }

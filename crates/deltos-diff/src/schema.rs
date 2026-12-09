@@ -337,7 +337,7 @@ impl Ctx<'_> {
             namespace: self.target.namespace.clone(),
             ..s.object.clone()
         };
-        let mut def = TableDef::from_info(flavor, &object, &s.info);
+        let mut def = table_def(flavor, &object, &s.info);
         for key in &mut def.foreign_keys {
             if key.target.namespace == self.source.namespace {
                 key.target.namespace = self.target.namespace.clone();
@@ -373,6 +373,21 @@ impl Ctx<'_> {
             }
         }
         def
+    }
+
+    /// A PostgreSQL statement from the source with its casts and sequences naming the
+    /// target schema; other statements as they are.
+    fn requalified(&self, flavor: Flavor, statement: String) -> String {
+        match (
+            flavor,
+            schema_of(&self.source.namespace),
+            schema_of(&self.target.namespace),
+        ) {
+            (Flavor::Postgres, Some(from), Some(to)) if from != to => {
+                requalify(&statement, from, to, false)
+            }
+            _ => statement,
+        }
     }
 
     /// What the person should know about a column that is about to be created.
@@ -414,7 +429,7 @@ impl Ctx<'_> {
         phases: &mut Phases,
     ) {
         let flavor = self.flavor.unwrap_or(self.names);
-        let current = TableDef::from_info(flavor, &t.object, &t.info);
+        let current = table_def(flavor, &t.object, &t.info);
         let wanted = self.wanted(flavor, s);
         let names = self.names;
         let schemas = (
@@ -462,6 +477,7 @@ impl Ctx<'_> {
                         if !same
                             && flavor == Flavor::Postgres
                             && w.default.as_deref().is_some_and(|d| d.contains("nextval("))
+                            && w.default.as_deref().map(squash) != c.default.as_deref().map(squash)
                         {
                             out.notes.push(format!(
                                 "{}.{} takes its default from a sequence, which must exist in the target first; sequences are not scripted.",
@@ -605,22 +621,13 @@ impl Ctx<'_> {
                 None => new_indexes.push((w, wanted_method)),
             }
         }
-        for (i, c) in current.indexes.iter().enumerate() {
-            if !taken[i] {
-                out.details.push(Detail {
-                    change: Change::Removed,
-                    part: Part::Index,
-                    name: c.name.clone(),
-                    before: Some(describe_index(c)),
-                    after: None,
-                });
-            }
-        }
         // SQLite indexes made by a statement of their own are made by it again, so a
         // `WHERE`, an expression or a collation comes along, and an index with an access
         // method of its own (`gin`, `FULLTEXT`, `text`) is written with it. Those run
         // after the plan.
         let mut replayed = Vec::new();
+        // Indexes that go away are listed before the ones that come.
+        let removed_at = out.details.len();
         for (w, wanted_method) in new_indexes {
             let mut def = IndexDef {
                 sql: None,
@@ -646,17 +653,59 @@ impl Ctx<'_> {
                 before: None,
                 after: Some(describe_index(&def)),
             });
-            if let Some(statement) = self.flavor.and_then(|f| {
-                method_index(f, &current, &def, wanted_method.as_deref(), &mut out.notes)
-            }) {
-                replayed.push(statement);
-                continue;
+            if let Some(f) = self.flavor {
+                let definition = s.info.definition.as_deref();
+                match index_statement(
+                    f,
+                    &current,
+                    &def,
+                    &w.name,
+                    wanted_method.as_deref(),
+                    definition,
+                    &mut out.notes,
+                ) {
+                    IndexWrite::Plan => {}
+                    IndexWrite::Write(statement) => {
+                        replayed.push(self.requalified(f, statement));
+                        continue;
+                    }
+                    IndexWrite::Skip => {
+                        // The target's index on the same columns stays rather than
+                        // going with nothing in its place.
+                        if let Some(i) = (0..current.indexes.len())
+                            .find(|&i| !taken[i] && same_index(names, &current.indexes[i], w))
+                        {
+                            taken[i] = true;
+                            indexes.push(Staged {
+                                from: Some(i),
+                                def: current.indexes[i].clone(),
+                            });
+                        }
+                        continue;
+                    }
+                }
             }
+
             match w.sql.as_deref().filter(|_| replay) {
                 Some(sql) => replayed.push(sql.trim().trim_end_matches(';').to_owned()),
                 None => indexes.push(Staged { from: None, def }),
             }
         }
+
+        let gone: Vec<Detail> = current
+            .indexes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !taken[*i])
+            .map(|(_, c)| Detail {
+                change: Change::Removed,
+                part: Part::Index,
+                name: c.name.clone(),
+                before: Some(describe_index(c)),
+                after: None,
+            })
+            .collect();
+        out.details.splice(removed_at..removed_at, gone);
 
         // Foreign keys, matched by what they say.
         let mut keys: Vec<Staged<ForeignKeyDef>> = Vec::new();
@@ -817,7 +866,7 @@ impl Ctx<'_> {
                 phases.late_keys.extend(replay.triggers);
                 continue;
             }
-            if flavor == Flavor::Mysql && def.columns.iter().any(|c| c.generated) {
+            if def.columns.iter().any(|c| c.generated) {
                 out.notes.push(format!(
                     "{}: not scripted. It has generated columns; create it from its definition.",
                     def.name
@@ -839,12 +888,25 @@ impl Ctx<'_> {
             let mut with_method = Vec::new();
             let mut plain = Vec::new();
             for (j, index) in def.indexes.iter().enumerate() {
+                if index.primary || is_mongo_id(flavor, index) {
+                    plain.push(index.clone());
+                    continue;
+                }
                 let m = s.info.indexes.get(j).and_then(|x| x.method.as_deref());
-                match method_index(flavor, &def, index, m, &mut out.notes) {
-                    Some(statement) if !index.primary && !is_mongo_id(flavor, index) => {
-                        with_method.push(statement)
+                match index_statement(
+                    flavor,
+                    &def,
+                    index,
+                    &index.name,
+                    m,
+                    s.info.definition.as_deref(),
+                    &mut out.notes,
+                ) {
+                    IndexWrite::Plan => plain.push(index.clone()),
+                    IndexWrite::Write(statement) => {
+                        with_method.push(self.requalified(flavor, statement))
                     }
-                    _ => plain.push(index.clone()),
+                    IndexWrite::Skip => {}
                 }
             }
             def.indexes = plain;
@@ -1031,71 +1093,159 @@ fn sqlite_replay(def: &TableDef, definition: Option<&str>) -> Option<Replay> {
     (!replay.create.is_empty()).then_some(replay)
 }
 
-/// The statement for an index whose access method the planner does not write: a
-/// PostgreSQL `USING gin`, a MySQL `FULLTEXT` or `HASH`, a MongoDB `text` or `2dsphere`
-/// key. `None` for a plain index, which the planner writes.
-fn method_index(
+/// How a new index is made.
+enum IndexWrite {
+    /// By the planner, from its columns.
+    Plan,
+    /// By this statement, which says more than the columns do.
+    Write(String),
+    /// Not at all: Deltos cannot write it. A note says so.
+    Skip,
+}
+
+/// How to make a new index `index` on `table`, from the source's index named
+/// `source_name`, with access method `method`, in a table whose definition is
+/// `definition`.
+///
+/// - PostgreSQL: the source's own `CREATE INDEX`, moved to the target table, so a
+///   method, operator class, expression or `WHERE` comes along.
+/// - MySQL: `FULLTEXT`, `SPATIAL` and `USING HASH`, which the planner does not write.
+/// - MongoDB: a single-field `text`, `2dsphere` or `hashed` key.
+/// - SQLite: the planner, or the caller replays the index's own statement.
+fn index_statement(
     flavor: Flavor,
     table: &TableDef,
     index: &IndexDef,
+    source_name: &str,
     method: Option<&str>,
+    definition: Option<&str>,
     notes: &mut Vec<String>,
-) -> Option<String> {
-    let method = method.map(str::trim).filter(|m| !m.is_empty())?;
-    if method.eq_ignore_ascii_case("btree") || matches!(flavor, Flavor::Sqlite { .. }) {
-        return None;
-    }
-    if flavor == Flavor::Mongo && method.parse::<f64>().is_ok() {
-        return None;
-    }
-    if !method
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        notes.push(format!(
-            "Index {} uses the method {method}, which is not scripted; it is written as a plain index.",
-            index.name
-        ));
-        return None;
-    }
+) -> IndexWrite {
+    let method = method.map(str::trim).filter(|m| !m.is_empty());
     let d = flavor.dialect();
-    let columns = index
-        .columns
-        .iter()
-        .map(|c| d.quote_ident(c))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let unique = if index.unique { "UNIQUE " } else { "" };
     let name = d.quote_ident(&index.name);
     let on = d.qualified(&table.qualifier, &table.name);
+    let columns = || {
+        index
+            .columns
+            .iter()
+            .map(|c| d.quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let unique = if index.unique { "UNIQUE " } else { "" };
     match flavor {
-        Flavor::Postgres => Some(format!(
-            "CREATE {unique}INDEX {name} ON {on} USING {} ({columns})",
-            method.to_ascii_lowercase()
-        )),
-        Flavor::Mysql => Some(match method.to_ascii_uppercase().as_str() {
-            kind @ ("FULLTEXT" | "SPATIAL") => {
-                format!("CREATE {kind} INDEX {name} ON {on} ({columns})")
+        Flavor::Postgres => {
+            if let Some(statement) =
+                definition.and_then(|def| postgres_index(def, source_name, &name, &on))
+            {
+                return IndexWrite::Write(statement);
             }
-            other => format!("CREATE {unique}INDEX {name} ON {on} ({columns}) USING {other}"),
-        }),
-        Flavor::Mongo => {
-            let json = |t: &str| serde_json::to_string(t).ok();
-            let key = index
-                .columns
-                .iter()
-                .map(|c| Some(format!("{}: {}", json(c)?, json(method)?)))
-                .collect::<Option<Vec<_>>>()?
-                .join(", ");
-            let unique = if index.unique { ", unique: true" } else { "" };
-            Some(format!(
-                "db.runCommand({{createIndexes: {}, indexes: [{{key: {{{key}}}, name: {}{unique}}}]}})",
-                json(&table.name)?,
-                json(&index.name)?
-            ))
+            match method {
+                Some(m) if !m.eq_ignore_ascii_case("btree") => {
+                    notes.push(format!(
+                        "Index {} uses {m}, and its statement is not in the source's definition; create it by hand.",
+                        index.name
+                    ));
+                    IndexWrite::Skip
+                }
+                _ => IndexWrite::Plan,
+            }
         }
-        Flavor::Sqlite { .. } => None,
+        Flavor::Mysql => match method.map(str::to_ascii_uppercase).as_deref() {
+            None | Some("BTREE") => IndexWrite::Plan,
+            Some(kind @ ("FULLTEXT" | "SPATIAL" | "RTREE")) => {
+                let kind = if kind == "RTREE" { "SPATIAL" } else { kind };
+                IndexWrite::Write(format!(
+                    "CREATE {kind} INDEX {name} ON {on} ({})",
+                    columns()
+                ))
+            }
+            Some("HASH") => {
+                notes.push(format!(
+                    "Index {} is a HASH index, which only MEMORY tables keep; InnoDB makes it a BTREE.",
+                    index.name
+                ));
+                IndexWrite::Write(format!(
+                    "CREATE {unique}INDEX {name} ON {on} ({}) USING HASH",
+                    columns()
+                ))
+            }
+            Some(other) => {
+                notes.push(format!(
+                    "Index {} is of type {other}, which is not scripted; it is written as a plain index.",
+                    index.name
+                ));
+                IndexWrite::Plan
+            }
+        },
+        Flavor::Mongo => {
+            let Some(m) = method.filter(|m| m.parse::<f64>().is_err()) else {
+                return IndexWrite::Plan;
+            };
+            let single = match index.columns.as_slice() {
+                [c] if !c.starts_with("_fts") => Some(c),
+                _ => None,
+            };
+            let json = |t: &str| serde_json::to_string(t).ok();
+            let statement = single.and_then(|c| {
+                let unique = if index.unique { ", unique: true" } else { "" };
+                Some(format!(
+                    "db.runCommand({{createIndexes: {}, indexes: [{{key: {{{}: {}}}, name: {}{unique}}}]}})",
+                    json(&table.name)?,
+                    json(c)?,
+                    json(m)?,
+                    json(&index.name)?
+                ))
+            });
+            match statement {
+                Some(statement) => IndexWrite::Write(statement),
+                None => {
+                    notes.push(format!(
+                        "Index {} is a {m} index over several keys; create it by hand.",
+                        index.name
+                    ));
+                    IndexWrite::Skip
+                }
+            }
+        }
+        Flavor::Sqlite { .. } => IndexWrite::Plan,
     }
+}
+
+/// The source's `CREATE INDEX` for the index `source_name`, from a PostgreSQL table
+/// definition, renamed to `name` (quoted) and put on the table `on` (quoted).
+fn postgres_index(definition: &str, source_name: &str, name: &str, on: &str) -> Option<String> {
+    for range in split_statements(definition, Dialect::Postgres) {
+        let statement = definition.get(range)?.trim().trim_end_matches(';').trim();
+        let head = if statement.starts_with("CREATE INDEX ") {
+            "CREATE INDEX "
+        } else if statement.starts_with("CREATE UNIQUE INDEX ") {
+            "CREATE UNIQUE INDEX "
+        } else {
+            continue;
+        };
+        let rest = &statement[head.len()..];
+        let Some(at) = rest.find(" ON ") else {
+            continue;
+        };
+        let found = rest[..at].trim();
+        let found = match found.strip_prefix('"').and_then(|f| f.strip_suffix('"')) {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => found.to_owned(),
+        };
+        if found != source_name {
+            continue;
+        }
+        let after = &rest[at + 4..];
+        let (only, after) = match after.strip_prefix("ONLY ") {
+            Some(after) => ("ONLY ", after),
+            None => ("", after),
+        };
+        let using = after.find(" USING ")?;
+        return Some(format!("{head}{name} ON {only}{on}{}", &after[using..]));
+    }
+    None
 }
 
 /// What `CREATE TABLE` from columns, keys and indexes leaves out of a new table that its
@@ -1113,7 +1263,7 @@ fn not_carried(flavor: Flavor, name: &str, s: &SnapshotObject) -> Option<String>
         missing.push("table options such as the engine and character set");
     }
     if flavor == Flavor::Postgres {
-        missing.push("identity and generated columns, collations and triggers");
+        missing.push("identity columns, collations and triggers");
     }
     (!missing.is_empty()).then(|| {
         format!(
@@ -1228,6 +1378,58 @@ fn kind_label(kind: ObjectKind) -> &'static str {
         ObjectKind::Collection => "collection",
         _ => "table",
     }
+}
+
+/// A table's structure as the planner works with it. In PostgreSQL a generated column is
+/// marked as such, from the definition, which writes it `GENERATED ALWAYS AS`; the
+/// catalog gives its expression as its default.
+fn table_def(flavor: Flavor, object: &ObjectRef, info: &deltos_data::ObjectInfo) -> TableDef {
+    let mut def = TableDef::from_info(flavor, object, info);
+    if flavor == Flavor::Postgres
+        && let Some(definition) = info.definition.as_deref()
+    {
+        let generated = postgres_generated(definition);
+        for c in &mut def.columns {
+            if generated.contains(&c.name) {
+                c.generated = true;
+            }
+        }
+    }
+    def
+}
+
+/// The columns a PostgreSQL `CREATE TABLE` writes as `GENERATED ALWAYS AS`.
+fn postgres_generated(definition: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in definition.lines() {
+        let line = line.trim();
+        if !line.contains(" GENERATED ALWAYS AS (") {
+            continue;
+        }
+        let name = match line.strip_prefix('"') {
+            Some(rest) => {
+                // A quoted name ends at a quote not doubled.
+                let mut name = String::new();
+                let mut chars = rest.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    name.push(c);
+                }
+                name
+            }
+            None => line.split_whitespace().next().unwrap_or("").to_owned(),
+        };
+        if !name.is_empty() {
+            out.insert(name);
+        }
+    }
+    out
 }
 
 /// Whitespace collapsed, for comparing statements written by different servers.

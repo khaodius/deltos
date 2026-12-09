@@ -103,25 +103,30 @@ fn json(v: &Value) -> Option<serde_json::Value> {
     }
 }
 
-/// A number in a form that compares exactly: sign, digits before the point without
-/// leading zeros, digits after it without trailing zeros.
+/// A number in a form that compares exactly: sign, significant digits without leading or
+/// trailing zeros, and where the point goes among them (`point` digits from the left;
+/// negative or past the end for small and large numbers). Zero has no digits.
 #[derive(Debug, Clone)]
 pub(crate) struct Decimal {
     negative: bool,
-    int: String,
-    frac: String,
+    digits: String,
+    point: i64,
 }
 
 impl Ord for Decimal {
     fn cmp(&self, other: &Self) -> Ordering {
-        let zero = |d: &Decimal| d.int.is_empty() && d.frac.is_empty();
+        let zero = |d: &Decimal| d.digits.is_empty();
         let (a_neg, b_neg) = (self.negative && !zero(self), other.negative && !zero(other));
-        let magnitude = || {
-            self.int
-                .len()
-                .cmp(&other.int.len())
-                .then_with(|| self.int.cmp(&other.int))
-                .then_with(|| self.frac.cmp(&other.frac))
+        let magnitude = || match (zero(self), zero(other)) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            // Both start with a non-zero digit, so the one whose point is further right
+            // is larger; with the point in the same place, the digits decide.
+            (false, false) => self
+                .point
+                .cmp(&other.point)
+                .then_with(|| self.digits.cmp(&other.digits)),
         };
         match (a_neg, b_neg) {
             (false, true) => Ordering::Greater,
@@ -177,16 +182,9 @@ fn parse_decimal(text: &str) -> Option<Decimal> {
         b'+' => (false, &text[1..]),
         _ => (false, text),
     };
-    // An exponent, as in `1.5e+20`, moves the point; one too large to write out is no
-    // exact number.
+    // An exponent, as in `1.5e+20`, moves the point.
     let (mantissa, exponent) = match rest.find(['e', 'E']) {
-        Some(at) => {
-            let exponent: i32 = rest[at + 1..].parse().ok()?;
-            if exponent.unsigned_abs() > 400 {
-                return None;
-            }
-            (&rest[..at], exponent)
-        }
+        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
         None => (rest, 0),
     };
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -196,27 +194,17 @@ fn parse_decimal(text: &str) -> Option<Decimal> {
     if !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let (int, frac) = if exponent == 0 {
-        (int.to_owned(), frac.to_owned())
-    } else {
-        let digits = format!("{int}{frac}");
-        // Where the point goes, counted in digits from the left; may fall outside.
-        let point = int.len() as i64 + i64::from(exponent);
-        if point <= 0 {
-            let zeros = "0".repeat(point.unsigned_abs() as usize);
-            (String::new(), format!("{zeros}{digits}"))
-        } else if point as usize >= digits.len() {
-            let zeros = "0".repeat(point as usize - digits.len());
-            (format!("{digits}{zeros}"), String::new())
-        } else {
-            let (a, b) = digits.split_at(point as usize);
-            (a.to_owned(), b.to_owned())
-        }
-    };
+    let all = format!("{int}{frac}");
+    let leading = all.len() - all.trim_start_matches('0').len();
+    let digits = all.trim_start_matches('0').trim_end_matches('0').to_owned();
+    let point = i64::try_from(int.len())
+        .ok()?
+        .saturating_sub(i64::try_from(leading).ok()?)
+        .saturating_add(exponent);
     Some(Decimal {
         negative,
-        int: int.trim_start_matches('0').to_owned(),
-        frac: frac.trim_end_matches('0').to_owned(),
+        point: if digits.is_empty() { 0 } else { point },
+        digits,
     })
 }
 
@@ -244,6 +232,10 @@ mod tests {
     #[test]
     fn exponent_forms_are_exact() {
         let n = ValueKind::Decimal;
+        assert!(same_value(&t("1e500"), &t("10e499"), n));
+        assert_eq!(key_cmp(&t("1e-401"), &Value::Int(0), n), Ordering::Greater);
+        assert_eq!(key_cmp(&t("-1e-401"), &t("-0.0"), n), Ordering::Less);
+        assert!(same_value(&t("-0e5"), &Value::Int(0), n));
         assert!(same_value(&t("1.5e+3"), &Value::Int(1500), n));
         assert!(same_value(&t("25E-3"), &t("0.025"), n));
         assert_eq!(key_cmp(&t("1e+20"), &Value::Int(5), n), Ordering::Greater);
