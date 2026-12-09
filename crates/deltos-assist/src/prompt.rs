@@ -30,7 +30,7 @@ pub fn messages(question: &str, dialect: &Dialect, tables: &[Table], others: &[S
     };
     let system = format!(
         "You write {language} for {target}. Use only the tables and columns in the schema \
-         below, with their exact names and quoting rules for {name}. Write a query that \
+         below, written exactly as the schema writes them, with the quoting rules for {name}. Write a query that \
          reads unless the request clearly asks to change data. Answer with the query alone \
          in one fenced code block, with a short comment above it only when an assumption \
          needed saying. If the schema cannot answer the request, answer with a comment \
@@ -55,14 +55,57 @@ pub fn extract(answer: &str) -> String {
         }
     }
     let Some(open) = text.find("```") else {
-        return text.trim().to_owned();
+        return cap(text.trim());
     };
     let after = &text[open + 3..];
+    let first_line = after.split('\n').next().unwrap_or("");
+    // All on one line: ```sql SELECT 1```, the language tag being the first word.
+    if let Some(end) = first_line.find("```") {
+        let inner = first_line[..end].trim();
+        let body = match inner.split_once(char::is_whitespace) {
+            Some((tag, rest)) if is_tag(tag) && !rest.trim().is_empty() => rest,
+            _ => inner,
+        };
+        return cap(body.trim());
+    }
     // The language tag runs to the end of the fence's line.
     let body_start = after.find('\n').map_or(after.len(), |i| i + 1);
     let body = &after[body_start..];
     let body = body.find("```").map_or(body, |end| &body[..end]);
-    body.trim().to_owned()
+    cap(body.trim())
+}
+
+/// Whether `word` names a code block's language rather than starting the query.
+fn is_tag(word: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "sql",
+        "mysql",
+        "postgresql",
+        "postgres",
+        "pgsql",
+        "plpgsql",
+        "sqlite",
+        "mariadb",
+        "javascript",
+        "js",
+        "mongodb",
+        "mongo",
+        "mongosh",
+        "json",
+        "text",
+    ];
+    TAGS.iter().any(|t| t.eq_ignore_ascii_case(word))
+}
+
+/// Longest query taken from an answer.
+pub const MAX_QUERY: usize = 64 * 1024;
+
+fn cap(text: &str) -> String {
+    let mut end = text.len().min(MAX_QUERY);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 #[cfg(test)]
@@ -81,6 +124,9 @@ mod tests {
         assert_eq!(extract("<think>never closed"), "");
         assert_eq!(extract("```sql\nSELECT 5"), "SELECT 5");
         assert_eq!(extract("```"), "");
+        assert_eq!(extract("```sql SELECT 6```"), "SELECT 6");
+        assert_eq!(extract("```SELECT 7```"), "SELECT 7");
+        assert!(extract(&"x".repeat(MAX_QUERY * 2)).len() <= MAX_QUERY);
     }
 
     #[test]

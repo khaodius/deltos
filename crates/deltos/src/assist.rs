@@ -37,16 +37,54 @@ pub fn dialect(kind: DriverKind, version: &str) -> Dialect {
     }
 }
 
-/// How queries write `object`: unqualified in PostgreSQL's `public` schema and when the
-/// connection has one namespace, else `namespace.name`.
-fn written(object: &ObjectRef, qualify: bool) -> String {
+/// How queries write `object`. SQL: unqualified in PostgreSQL's `public` schema and
+/// when the connection has one namespace, else `namespace.name`. MongoDB: `db.name`, or
+/// `db.getSiblingDB("other").name` when there are several databases.
+fn written(kind: DriverKind, object: &ObjectRef, qualify: bool) -> String {
     let last = object.namespace.last().map(String::as_str);
+    if kind == DriverKind::Mongodb {
+        return match last {
+            Some(db) if qualify => format!(
+                "db.getSiblingDB({}).getCollection({})",
+                json_string(db),
+                json_string(&object.name)
+            ),
+            _ => format!("db.getCollection({})", json_string(&object.name)),
+        };
+    }
     match last {
-        Some("public") | None => object.name.clone(),
+        None => object.name.clone(),
+        Some("public") if kind == DriverKind::Postgres => object.name.clone(),
         Some(_) if !qualify => object.name.clone(),
         Some(ns) => format!("{ns}.{}", object.name),
     }
 }
+
+fn json_string(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
+/// Namespaces that belong to the server rather than the person's data.
+fn is_system(kind: DriverKind, name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    match kind {
+        DriverKind::Postgres => n == "information_schema" || n.starts_with("pg_"),
+        DriverKind::Mysql => matches!(
+            n.as_str(),
+            "mysql" | "information_schema" | "performance_schema" | "sys"
+        ),
+        DriverKind::Mongodb => matches!(n.as_str(), "admin" | "config" | "local"),
+        _ => false,
+    }
+}
+
+/// Longest the schema may take to read before the question is given up.
+const READ_SCHEMA: std::time::Duration = std::time::Duration::from_secs(60);
+/// Most fields described per collection.
+const MAX_FIELDS: usize = 300;
+/// A document with more fields than this, most of them rare, is keyed by data (ids,
+/// emails, dates): its keys are not sent, only that it has such keys.
+const DYNAMIC_KEYS: usize = 20;
 
 fn kind_word(kind: ObjectKind) -> &'static str {
     match kind {
@@ -60,6 +98,21 @@ fn kind_word(kind: ObjectKind) -> &'static str {
 /// The described tables for `question`, and the names of the others.
 pub async fn gather(
     conn: Arc<dyn Connection>,
+    kind: DriverKind,
+    question: String,
+    max_tables: usize,
+) -> Result<(Vec<Table>, Vec<String>), String> {
+    tokio::time::timeout(
+        READ_SCHEMA,
+        gather_unbounded(conn, kind, question, max_tables),
+    )
+    .await
+    .unwrap_or_else(|_| Err("Reading the schema took longer than a minute.".into()))
+}
+
+async fn gather_unbounded(
+    conn: Arc<dyn Connection>,
+    kind: DriverKind,
     question: String,
     max_tables: usize,
 ) -> Result<(Vec<Table>, Vec<String>), String> {
@@ -74,6 +127,7 @@ pub async fn gather(
     let paths: Vec<Vec<String>> = namespaces
         .into_iter()
         .filter(|n| n.kind == wanted)
+        .filter(|n| !n.path.last().is_some_and(|l| is_system(kind, l)))
         .map(|n| n.path)
         .take(MAX_NAMESPACES)
         .collect();
@@ -104,7 +158,7 @@ pub async fn gather(
     }
     let named: Vec<(String, Option<String>)> = objects
         .iter()
-        .map(|e| (written(&e.object, qualify), e.comment.clone()))
+        .map(|e| (written(kind, &e.object, qualify), e.comment.clone()))
         .collect();
     let picked = deltos_assist::rank(&question, &named, max_tables.max(1));
     let picked_set: HashSet<usize> = picked.iter().copied().collect();
@@ -115,13 +169,13 @@ pub async fn gather(
             (e.object.clone(), e.estimated_rows, e.comment.clone())
         })
         .collect();
-    let mut tables = describe_all(&conn, refs, qualify).await;
+    let mut tables = describe_all(&conn, kind, refs, qualify).await;
     // The tables linked to the picked ones by foreign keys, so joins have both ends.
     let have: HashSet<String> = tables.iter().map(|t| t.0.name.clone()).collect();
     let mut neighbors: Vec<(ObjectRef, Option<u64>, Option<String>)> = Vec::new();
     for (_, targets) in &tables {
         for target in targets {
-            let name = written(target, qualify);
+            let name = written(kind, target, qualify);
             if !have.contains(&name)
                 && !neighbors.iter().any(|n| n.0 == *target)
                 && neighbors.len() < MAX_NEIGHBORS
@@ -130,7 +184,10 @@ pub async fn gather(
             }
         }
     }
-    tables.extend(describe_all(&conn, neighbors, qualify).await);
+    tables.extend(describe_all(&conn, kind, neighbors, qualify).await);
+    if tables.is_empty() && !picked.is_empty() {
+        return Err("The schema could not be read from this connection.".into());
+    }
     let described: HashSet<String> = tables.iter().map(|t| t.0.name.clone()).collect();
     let others: Vec<String> = named
         .into_iter()
@@ -145,12 +202,13 @@ pub async fn gather(
 /// to describe are left out.
 async fn describe_all(
     conn: &Arc<dyn Connection>,
+    kind: DriverKind,
     refs: Vec<(ObjectRef, Option<u64>, Option<String>)>,
     qualify: bool,
 ) -> Vec<(Table, Vec<ObjectRef>)> {
     let jobs = refs.into_iter().map(|(object, rows, comment)| {
         let conn = conn.clone();
-        async move { describe(conn, object, rows, comment, qualify).await }
+        async move { describe(conn, kind, object, rows, comment, qualify).await }
     });
     futures::stream::iter(jobs)
         .buffered(PARALLEL)
@@ -161,13 +219,14 @@ async fn describe_all(
 
 async fn describe(
     conn: Arc<dyn Connection>,
+    kind: DriverKind,
     object: ObjectRef,
     rows: Option<u64>,
     comment: Option<String>,
     qualify: bool,
 ) -> Option<(Table, Vec<ObjectRef>)> {
     let mut table = Table {
-        name: written(&object, qualify),
+        name: written(kind, &object, qualify),
         kind: kind_word(object.kind),
         comment,
         estimated_rows: rows,
@@ -176,18 +235,7 @@ async fn describe(
     if object.kind == ObjectKind::Collection {
         let schema = conn.schema(&object, SAMPLE).await.ok()?;
         table.estimated_rows = table.estimated_rows.or(schema.total);
-        for top in &schema.fields {
-            for f in top.walk() {
-                let types: Vec<&str> = f.types.iter().map(|t| t.name.as_str()).take(3).collect();
-                table.fields.push(Field {
-                    name: f.path.clone(),
-                    type_name: types.join("|"),
-                    primary_key: f.key,
-                    share: Some(f.share()),
-                    ..Field::default()
-                });
-            }
-        }
+        document_fields(&schema.fields, "", &mut table.fields);
         return Some((table, Vec::new()));
     }
     let info = conn.describe(&object).await.ok()?;
@@ -210,7 +258,7 @@ async fn describe(
         .iter()
         .map(|fk| ForeignKey {
             columns: fk.columns.clone(),
-            target: written(&fk.target, qualify),
+            target: written(kind, &fk.target, qualify),
             target_columns: fk.target_columns.clone(),
         })
         .collect();
@@ -238,6 +286,55 @@ async fn describe(
     Some((table, targets))
 }
 
+/// Whether `fields` look like keys made from data rather than a fixed shape: many of
+/// them, most present in few documents.
+fn keyed_by_data(fields: &[deltos_data::SchemaField]) -> bool {
+    fields.len() > DYNAMIC_KEYS
+        && fields.iter().filter(|f| f.share() < 0.2).count() * 2 > fields.len()
+}
+
+/// The sampled fields under `fields`, flattened to paths, at most [`MAX_FIELDS`]. A
+/// document keyed by data is written `parent.<key>` with no key named, so values used
+/// as keys never reach the prompt.
+fn document_fields(fields: &[deltos_data::SchemaField], parent: &str, out: &mut Vec<Field>) {
+    if keyed_by_data(fields) {
+        let mut types: Vec<&str> = Vec::new();
+        for f in fields {
+            for t in &f.types {
+                if !types.contains(&t.name.as_str()) && types.len() < 3 {
+                    types.push(&t.name);
+                }
+            }
+        }
+        if out.len() < MAX_FIELDS {
+            out.push(Field {
+                name: if parent.is_empty() {
+                    "<key>".into()
+                } else {
+                    format!("{parent}.<key>")
+                },
+                type_name: format!("{} (keys vary by document)", types.join("|")),
+                ..Field::default()
+            });
+        }
+        return;
+    }
+    for f in fields {
+        if out.len() >= MAX_FIELDS {
+            return;
+        }
+        let types: Vec<&str> = f.types.iter().map(|t| t.name.as_str()).take(3).collect();
+        out.push(Field {
+            name: f.path.clone(),
+            type_name: types.join("|"),
+            primary_key: f.key,
+            share: Some(f.share()),
+            ..Field::default()
+        });
+        document_fields(&f.fields, &f.path, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,12 +342,18 @@ mod tests {
     #[test]
     fn reads_the_demo_schema_for_a_question() {
         let conn: Arc<dyn Connection> = Arc::new(crate::demo::DemoConnection::new());
-        let (tables, others) = futures::executor::block_on(gather(
-            conn,
-            "countries of users who signed up this year".into(),
-            5,
-        ))
-        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tables, others) = rt
+            .block_on(gather(
+                conn,
+                DriverKind::Postgres,
+                "countries of users who signed up this year".into(),
+                5,
+            ))
+            .unwrap();
         let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names[0], "users", "{names:?}");
         // orders points at users: described too, for the join.
@@ -258,6 +361,73 @@ mod tests {
         assert!(tables.iter().all(|t| !t.fields.is_empty()));
         assert!(!others.is_empty());
         assert!(others.iter().all(|o| !names.contains(&o.as_str())));
+    }
+
+    #[test]
+    fn data_keys_are_not_sent() {
+        use deltos_data::{SchemaField, SchemaType, ValueKind};
+        let leaf = |name: &str, share: u64| SchemaField {
+            name: name.into(),
+            path: format!("by_email.{name}"),
+            types: vec![SchemaType {
+                name: "int".into(),
+                kind: ValueKind::Int,
+                count: share,
+            }],
+            present: share,
+            of: 100,
+            ..SchemaField::default()
+        };
+        let emails: Vec<SchemaField> = (0..40)
+            .map(|i| leaf(&format!("p{i}@mail.test"), 1))
+            .collect();
+        let top = vec![SchemaField {
+            name: "by_email".into(),
+            path: "by_email".into(),
+            present: 100,
+            of: 100,
+            fields: emails,
+            ..SchemaField::default()
+        }];
+        let mut out = Vec::new();
+        document_fields(&top, "", &mut out);
+        let names: Vec<&str> = out.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["by_email", "by_email.<key>"]);
+        assert!(out.iter().all(|f| !f.type_name.contains('@')));
+    }
+
+    #[test]
+    fn writes_names_as_queries_do() {
+        let o = |ns: &[&str], name: &str| ObjectRef {
+            namespace: ns.iter().map(|s| (*s).to_owned()).collect(),
+            name: name.into(),
+            kind: ObjectKind::Table,
+        };
+        assert_eq!(
+            written(DriverKind::Postgres, &o(&["db", "public"], "t"), true),
+            "t"
+        );
+        assert_eq!(
+            written(DriverKind::Postgres, &o(&["db", "s"], "t"), true),
+            "s.t"
+        );
+        assert_eq!(
+            written(DriverKind::Mysql, &o(&["public"], "t"), true),
+            "public.t"
+        );
+        assert_eq!(written(DriverKind::Mysql, &o(&["shop"], "t"), false), "t");
+        assert_eq!(
+            written(DriverKind::Mongodb, &o(&["shop"], "users"), true),
+            r#"db.getSiblingDB("shop").getCollection("users")"#
+        );
+        assert_eq!(
+            written(DriverKind::Mongodb, &o(&["shop"], "users"), false),
+            r#"db.getCollection("users")"#
+        );
+        assert!(is_system(DriverKind::Postgres, "pg_catalog"));
+        assert!(is_system(DriverKind::Mysql, "performance_schema"));
+        assert!(is_system(DriverKind::Mongodb, "admin"));
+        assert!(!is_system(DriverKind::Sqlite, "main"));
     }
 
     #[test]

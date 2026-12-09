@@ -36,6 +36,8 @@ pub struct AssistPanel {
     answer: Option<Answer>,
     show_sent: bool,
     job: Option<Task<()>>,
+    /// Stops the work on the runtime, so a stopped question is not sent.
+    abort: Option<tokio::task::AbortHandle>,
     _subs: Vec<Subscription>,
 }
 
@@ -59,9 +61,8 @@ impl AssistPanel {
                     StateEvent::Settings | StateEvent::ActiveSession | StateEvent::Sessions
                 ) {
                     if !state.read(cx).settings.assist.enabled {
-                        // Turned off: forget the request in flight and what came back.
-                        this.job = None;
-                        this.status = None;
+                        // Turned off: stop the request in flight and forget what came back.
+                        this.cancel();
                         this.answer = None;
                         this.error = None;
                     }
@@ -78,6 +79,7 @@ impl AssistPanel {
             answer: None,
             show_sent: false,
             job: None,
+            abort: None,
             _subs: subs,
         }
     }
@@ -101,20 +103,38 @@ impl AssistPanel {
             return;
         };
         let conn = session.conn.clone();
+        let kind = session.kind;
         let connection = session.id.clone();
         let dialect = crate::assist::dialect(session.kind, &session.version);
         let net = cx.global::<Net>();
-        let key = net.run_blocking(deltos_settings::secrets::assist_key);
+        // The keychain is only asked when a key was saved: a local model needs none, and
+        // a system without a keychain should not stand in its way.
+        let saved = settings.key_origin.is_some();
+        let key = net.run_blocking(move || {
+            if saved {
+                deltos_settings::secrets::assist_key()
+            } else {
+                Ok(None)
+            }
+        });
         let max_tables = settings.max_tables as usize;
-        let work = net.run(async move {
+        let work = async move {
             let key = match key.await {
                 Some(Ok(k)) => k,
                 Some(Err(e)) => {
-                    tracing::warn!("could not read the model API key: {e}");
-                    None
+                    return Err(format!(
+                        "The API key could not be read from the keychain: {e}"
+                    ));
                 }
                 None => None,
             };
+            // A key goes only to the endpoint it was saved for.
+            if key.is_some()
+                && settings.key_origin.as_deref()
+                    != deltos_assist::client::origin(&settings.endpoint).as_deref()
+            {
+                return Err("The saved API key belongs to another endpoint. Save it again for this one in Settings > Editor.".to_owned());
+            }
             let provider = Provider {
                 endpoint: settings.endpoint,
                 model: settings.model,
@@ -122,7 +142,8 @@ impl AssistPanel {
             };
             provider.url().map_err(|e| e.to_string())?;
             let (tables, others) =
-                crate::assist::gather(Arc::clone(&conn), question.clone(), max_tables).await?;
+                crate::assist::gather(Arc::clone(&conn), kind, question.clone(), max_tables)
+                    .await?;
             let sent = deltos_assist::context::render(&tables, &others);
             let messages = deltos_assist::messages(&question, &dialect, &tables, &others);
             let reply = provider
@@ -138,7 +159,13 @@ impl AssistPanel {
                 query,
                 sent,
             })
+        };
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let handle = net.handle().spawn(async move {
+            let _ = tx.send(work.await);
         });
+        self.abort = Some(handle.abort_handle());
+        let work = async move { rx.await.ok() };
         self.status = Some("Reading the schema and asking the model…");
         self.error = None;
         self.job = Some(cx.spawn(async move |this, cx| {
@@ -147,13 +174,17 @@ impl AssistPanel {
                 .unwrap_or_else(|| Err("The request stopped.".to_owned()));
             this.update(cx, |this, cx| {
                 this.job = None;
+                this.abort = None;
                 this.status = None;
                 match result {
                     Ok(a) => {
                         this.answer = Some(a);
                         this.show_sent = false;
                     }
-                    Err(e) => this.error = Some(e.into()),
+                    Err(e) => {
+                        let e: String = e.chars().take(500).collect();
+                        this.error = Some(e.into());
+                    }
                 }
                 cx.notify();
             })
@@ -162,10 +193,17 @@ impl AssistPanel {
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        // Dropping the task stops waiting; the request itself ends with its timeout.
+    /// Stops the question in flight: the schema read and the request end where they are.
+    fn cancel(&mut self) {
+        if let Some(a) = self.abort.take() {
+            a.abort();
+        }
         self.job = None;
         self.status = None;
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.cancel();
         cx.notify();
     }
 
@@ -180,6 +218,12 @@ impl AssistPanel {
         self.workspace
             .update(cx, |w, cx| w.open(kind, true, cx))
             .ok();
+    }
+}
+
+impl Drop for AssistPanel {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 

@@ -273,8 +273,34 @@ pub fn screen_positions_known() -> bool {
 impl Workspace {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut layout = state.read(cx).settings.layout.clone();
+        if !state.read(cx).settings.assist.enabled {
+            // An Ask tab saved while the feature was on does not come back when it is off.
+            let gone: Vec<PanelId> = layout
+                .panels
+                .iter()
+                .filter(|p| p.kind == PanelKind::Assist)
+                .map(|p| p.id)
+                .collect();
+            for id in gone {
+                layout.dock.remove(id);
+                layout.panels.retain(|p| p.id != id);
+            }
+        }
         layout.sanitize();
-        let subs = vec![cx.subscribe(&state, |this, _, event, cx| match event {
+        let subs = vec![cx.subscribe(&state, |this, state, event, cx| match event {
+            StateEvent::Settings if !state.read(cx).settings.assist.enabled => {
+                // Turning plain-language queries off closes the Ask panels.
+                let open: Vec<PanelId> = this
+                    .layout
+                    .panels
+                    .iter()
+                    .filter(|p| p.kind == PanelKind::Assist)
+                    .map(|p| p.id)
+                    .collect();
+                for id in open {
+                    this.close_now(id, cx);
+                }
+            }
             StateEvent::Open { kind, pin } => this.open(kind.clone(), *pin, cx),
             StateEvent::ShowInGraph { connection, focus } => {
                 this.show_in_graph(Some((connection.clone(), focus.clone())), cx)

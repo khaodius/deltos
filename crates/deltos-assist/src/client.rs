@@ -51,10 +51,16 @@ impl Provider {
             .map_err(|e| Error::Setup(format!("The endpoint is not a URL: {e}")))?;
         match url.scheme() {
             "https" => {}
-            "http" if self.api_key.is_none() || is_local(&url) => {}
-            "http" => {
+            "http" if is_local(&url) => {}
+            "http" if self.api_key.is_none() && is_private(&url) => {}
+            "http" if self.api_key.is_some() => {
                 return Err(Error::Setup(
                     "An API key is only sent over https, or to this computer.".into(),
+                ));
+            }
+            "http" => {
+                return Err(Error::Setup(
+                    "Use https for a model outside this computer and your network.".into(),
                 ));
             }
             other => {
@@ -80,7 +86,9 @@ impl Provider {
     /// Sends `messages` and returns the answer's text. Runs on a Tokio runtime.
     pub async fn complete(&self, messages: Json) -> Result<String, Error> {
         let url = self.url()?;
+        // No redirects: one could carry the schema, or the key, somewhere else.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(TIMEOUT)
             .build()?;
@@ -113,7 +121,12 @@ impl Provider {
                         .and_then(Json::as_str)
                         .map(str::to_owned)
                 })
-                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(300).collect());
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            let message: String = message
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(300)
+                .collect();
             return Err(Error::Status {
                 status: status.as_u16(),
                 message,
@@ -126,6 +139,31 @@ impl Provider {
             .map(str::to_owned)
             .ok_or_else(|| Error::Answer("it has no message".into()))
     }
+}
+
+/// Whether `url` is on this computer or a private network, where plain http is usual
+/// for a model server.
+fn is_private(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d.ends_with(".local")
+                || d.ends_with(".lan")
+                || d.ends_with(".internal")
+                || !d.contains('.')
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xFE00) == 0xFC00,
+        None => false,
+    }
+}
+
+/// The scheme, host and port of an endpoint, which a saved key is bound to.
+pub fn origin(endpoint: &str) -> Option<String> {
+    url::Url::parse(endpoint.trim())
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
 }
 
 fn is_local(url: &url::Url) -> bool {
@@ -158,6 +196,18 @@ mod tests {
                 .is_ok()
         );
         assert!(provider("http://192.168.1.5/v1", None).url().is_ok());
+        assert!(provider("http://gpu-box:11434/v1", None).url().is_ok());
+        assert!(
+            provider("http://models.example.com/v1", None)
+                .url()
+                .is_err()
+        );
+        assert!(provider("http://192.168.1.5/v1", Some("k")).url().is_err());
+        assert_eq!(
+            origin("https://Example.com:8443/v1/").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(origin("nope"), None);
         assert!(provider("http://example.com/v1", Some("k")).url().is_err());
         assert!(provider("https://example.com/v1", Some("k")).url().is_ok());
         assert!(provider("ftp://example.com", None).url().is_err());
@@ -212,5 +262,12 @@ mod tests {
             e.to_string(),
             "the model's server answered 404: model not found"
         );
+        // A redirect is not followed, so nothing is posted twice or elsewhere.
+        let moved = serve_once("307 Temporary Redirect", "").await;
+        let e = provider(&moved, Some("k"))
+            .complete(json!([]))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("307"), "{e}");
     }
 }

@@ -69,6 +69,8 @@ pub struct Assist {
     pub model: String,
     /// Most tables described to the model for one question.
     pub max_tables: u32,
+    /// The endpoint origin the saved API key was saved for. The key goes nowhere else.
+    pub key_origin: Option<String>,
 }
 
 impl Default for Assist {
@@ -78,6 +80,7 @@ impl Default for Assist {
             endpoint: "http://localhost:11434/v1".into(),
             model: String::new(),
             max_tables: 25,
+            key_origin: None,
         }
     }
 }
@@ -907,7 +910,8 @@ impl Settings {
         // Connections need an id that is unique, since the keychain is keyed by it.
         let mut seen: Vec<String> = Vec::new();
         for (n, c) in self.connections.iter_mut().enumerate() {
-            if c.id.trim().is_empty() || seen.contains(&c.id) {
+            // `#` marks the keychain's own entries (an SSH secret, the model API key).
+            if c.id.trim().is_empty() || c.id.contains('#') || seen.contains(&c.id) {
                 c.id = format!("conn-{n}-{}", seen.len());
             }
             seen.push(c.id.clone());

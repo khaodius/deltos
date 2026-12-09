@@ -45,6 +45,8 @@ pub struct ForeignKey {
 /// Longest the schema part of a prompt may be, in bytes. Local models have small
 /// context windows; fields past it are cut, and the cut is said.
 pub const MAX_SCHEMA: usize = 48 * 1024;
+/// Longest name of a table or field the prompt writes, in characters.
+pub const MAX_NAME: usize = 128;
 /// Most names of tables left out that the prompt still lists.
 pub const MAX_OTHER_NAMES: usize = 300;
 
@@ -93,9 +95,8 @@ const STOP: &[&str] = &[
     "were", "what", "where", "which", "who", "with",
 ];
 
-/// The objects to describe for `question`, best first, at most `max`: those whose name
-/// or comment shares words with the question. When nothing matches and every object
-/// fits, all of them; otherwise the first `max` as listed.
+/// The objects to describe for `question`, at most `max`: first those whose name or
+/// comment shares words with the question, best first, then the others as listed.
 pub fn rank(question: &str, objects: &[(String, Option<String>)], max: usize) -> Vec<usize> {
     let asked: HashSet<String> = words(question)
         .into_iter()
@@ -128,11 +129,8 @@ pub fn rank(question: &str, objects: &[(String, Option<String>)], max: usize) ->
             (i, score)
         })
         .collect();
-    if scored.iter().all(|(_, s)| *s == 0) {
-        return (0..objects.len().min(max)).collect();
-    }
-    scored.retain(|(_, s)| *s > 0);
-    // Best first; ties keep the listing's order.
+    // Best first, then the rest as listed, so a small database is described whole and a
+    // join through a table the question does not name can still be written.
     scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     scored.into_iter().take(max).map(|(i, _)| i).collect()
 }
@@ -148,7 +146,7 @@ pub fn render(tables: &[Table], others: &[String]) -> String {
             cut = true;
             break;
         }
-        let _ = write!(out, "{} {}", t.kind, t.name);
+        let _ = write!(out, "{} {}", t.kind, one_line(&t.name, MAX_NAME));
         if let Some(n) = t.estimated_rows {
             let _ = write!(out, " -- about {n} rows");
         }
@@ -161,7 +159,12 @@ pub fn render(tables: &[Table], others: &[String]) -> String {
                 cut = true;
                 break;
             }
-            let _ = write!(out, "  {} {}", f.name, one_line(&f.type_name, 80));
+            let _ = write!(
+                out,
+                "  {} {}",
+                one_line(&f.name, MAX_NAME),
+                one_line(&f.type_name, 80)
+            );
             if f.primary_key {
                 out.push_str(" PRIMARY KEY");
             }
@@ -180,9 +183,9 @@ pub fn render(tables: &[Table], others: &[String]) -> String {
             let _ = writeln!(
                 out,
                 "  FOREIGN KEY ({}) REFERENCES {} ({})",
-                fk.columns.join(", "),
-                fk.target,
-                fk.target_columns.join(", ")
+                one_line(&fk.columns.join(", "), 400),
+                one_line(&fk.target, MAX_NAME),
+                one_line(&fk.target_columns.join(", "), 400)
             );
         }
         for ix in &t.indexes {
@@ -195,14 +198,19 @@ pub fn render(tables: &[Table], others: &[String]) -> String {
     }
     if !others.is_empty() {
         out.push_str("-- Other tables, not described here: ");
-        let names: Vec<&str> = others
-            .iter()
-            .take(MAX_OTHER_NAMES)
-            .map(String::as_str)
-            .collect();
-        out.push_str(&names.join(", "));
-        if others.len() > MAX_OTHER_NAMES {
-            let _ = write!(out, " and {} more", others.len() - MAX_OTHER_NAMES);
+        let mut listed = 0;
+        for name in others.iter().take(MAX_OTHER_NAMES) {
+            if out.len() >= MAX_SCHEMA + 8 * 1024 {
+                break;
+            }
+            if listed > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&one_line(name, MAX_NAME));
+            listed += 1;
+        }
+        if others.len() > listed {
+            let _ = write!(out, " and {} more", others.len() - listed);
         }
         out.push('\n');
     }
@@ -243,17 +251,22 @@ mod tests {
     #[test]
     fn ranks_tables_by_the_question() {
         let objects = named(&["users", "orders", "order_items", "products", "audit_log"]);
-        let picked = rank("total spent per user on orders last month", &objects, 10);
+        let picked = rank("total spent per user on orders last month", &objects, 3);
         assert_eq!(picked.len(), 3);
-        assert!(picked.contains(&0) && picked.contains(&1));
-        assert_eq!(rank("products", &objects, 10), [3]);
+        assert!(picked.contains(&0) && picked.contains(&1) && picked.contains(&2));
+        assert_eq!(rank("products", &objects, 2), [3, 0]);
+        // Room for all: all, matches first.
+        assert_eq!(rank("products", &objects, 10), [3, 0, 1, 2, 4]);
         assert!(picked.contains(&2));
         assert!(!picked.contains(&4));
         // Nothing matches: the first ones as listed.
         assert_eq!(rank("hello there", &objects, 2), [0, 1]);
         assert!(rank("anything", &[], 5).is_empty());
-        let with_comment = vec![("t1".to_owned(), Some("customer invoices".to_owned()))];
-        assert_eq!(rank("unpaid invoices", &with_comment, 5), [0]);
+        let with_comment = vec![
+            ("t0".to_owned(), None),
+            ("t1".to_owned(), Some("customer invoices".to_owned())),
+        ];
+        assert_eq!(rank("unpaid invoices", &with_comment, 1), [1]);
     }
 
     #[test]
@@ -308,5 +321,13 @@ mod tests {
         let text = render(&[t.clone(), t], &[]);
         assert!(text.len() < MAX_SCHEMA + 1024);
         assert!(text.contains("left out for length"));
+        let odd = Table {
+            name: "bad\nname".into(),
+            kind: "table",
+            ..Table::default()
+        };
+        let text = render(&[odd], &["x".repeat(10_000)]);
+        assert!(text.starts_with("table bad name ("));
+        assert!(text.len() < 1024);
     }
 }

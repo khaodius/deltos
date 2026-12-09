@@ -243,19 +243,25 @@ impl SettingsPanel {
         );
         let assist_key = cx.new(|cx| TextInput::new("Not needed locally", cx).masked());
         subs.push(cx.subscribe(&assist_endpoint, |this, input, e, cx| {
-            if matches!(e, InputEvent::Changed | InputEvent::Submit) {
-                let v = input.read(cx).text().trim().to_owned();
-                this.state.update(cx, |s, cx| {
+            let v = input.read(cx).text().trim().to_owned();
+            match e {
+                InputEvent::Changed => this.state.update(cx, |s, cx| {
                     s.update_settings_quietly(cx, |s| s.assist.endpoint = v)
-                });
+                }),
+                // Enter applies it everywhere, so the Ask panel names the new one.
+                InputEvent::Submit => this.set(cx, |s| s.assist.endpoint = v),
+                InputEvent::Cancel => {}
             }
         }));
         subs.push(cx.subscribe(&assist_model, |this, input, e, cx| {
-            if matches!(e, InputEvent::Changed | InputEvent::Submit) {
-                let v = input.read(cx).text().trim().to_owned();
-                this.state.update(cx, |s, cx| {
+            let v = input.read(cx).text().trim().to_owned();
+            match e {
+                InputEvent::Changed => this.state.update(cx, |s, cx| {
                     s.update_settings_quietly(cx, |s| s.assist.model = v)
-                });
+                }),
+                // Enter applies it everywhere, so the Ask panel names the new one.
+                InputEvent::Submit => this.set(cx, |s| s.assist.model = v),
+                InputEvent::Cancel => {}
             }
         }));
         subs.push(cx.subscribe(&assist_key, |this, _, e, cx| {
@@ -1775,17 +1781,18 @@ impl SettingsPanel {
                             .on_click(cx.listener(|this, _, _, cx| this.save_assist_key(cx))),
                     )
                     .child(
-                        button("assist-key-remove", "Remove", ButtonStyle::Ghost, t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.assist_key.update(cx, |i, cx| i.clear(cx));
-                                this.keep_assist_key(None, cx);
-                            }),
-                        ),
+                        button("assist-key-remove", "Remove", ButtonStyle::Ghost, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.keep_assist_key(None, cx))),
                     )
                     .into_any_element(),
                 t,
             ));
-        if let Some(note) = self.assist_key_note.clone() {
+        let note = self.assist_key_note.clone().or_else(|| {
+            a.key_origin
+                .as_ref()
+                .map(|o| format!("A key is saved for {o}.").into())
+        });
+        if let Some(note) = note {
             g = g.child(
                 div()
                     .py(px(4.))
