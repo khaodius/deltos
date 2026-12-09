@@ -8,7 +8,7 @@
 use deltos_data::{ForeignKey, ObjectRef};
 
 use super::Dialect;
-use super::complete::{Item, ItemKind, TableRef, quote_if_needed};
+use super::complete::{self, Item, ItemKind, TableRef, quote_if_needed};
 
 /// A table of the statement, with the keys the database reported for it.
 #[derive(Debug, Clone, Copy)]
@@ -23,16 +23,17 @@ pub struct Joined<'a> {
     pub referenced_by: &'a [ForeignKey],
 }
 
-/// Words that cannot stand as an alias without quoting.
+/// Words that cannot stand as an alias without quoting, beyond the dialect's keywords.
 const RESERVED: &[&str] = &[
-    "as", "at", "by", "do", "if", "in", "is", "no", "of", "on", "or", "to", "and", "asc", "all",
-    "any", "end", "for", "key", "not", "set", "use", "desc", "from", "into", "join", "left",
-    "like", "null", "full", "case", "cast", "else", "then", "true", "user", "when", "with",
+    "div", "int", "mod", "xor", "sql", "ssl", "add", "key", "row", "rows", "char", "drop", "as",
+    "at", "by", "do", "if", "in", "is", "no", "of", "on", "or", "to", "and", "asc", "all", "any",
+    "end", "for", "key", "not", "set", "use", "desc", "from", "into", "join", "left", "like",
+    "null", "full", "case", "cast", "else", "then", "true", "user", "when", "with",
 ];
 
 /// The short alias for a table: the first letter of each part of its name (`order_items`
 /// is `oi`, `OrderItems` is `oi`), with a number added while it is taken.
-pub fn alias_for(name: &str, taken: &[String]) -> String {
+pub fn alias_for(dialect: Dialect, name: &str, taken: &[String]) -> String {
     let mut base = String::new();
     let mut prev: Option<char> = None;
     for c in name.chars() {
@@ -51,7 +52,12 @@ pub fn alias_for(name: &str, taken: &[String]) -> String {
     if base.is_empty() {
         base.push('t');
     }
-    let free = |a: &str| !RESERVED.contains(&a) && !taken.iter().any(|t| t.eq_ignore_ascii_case(a));
+    let keywords = complete::keywords(dialect);
+    let free = |a: &str| {
+        !RESERVED.contains(&a)
+            && !keywords.iter().any(|k| k.eq_ignore_ascii_case(a))
+            && !taken.iter().any(|t| t.eq_ignore_ascii_case(a))
+    };
     if free(&base) {
         return base;
     }
@@ -108,11 +114,13 @@ fn uses_aliases(known: &[Joined]) -> bool {
     known.iter().any(|j| j.table.alias.is_some())
 }
 
-/// What the statement calls a known table in a condition.
+/// What the statement calls a known table in a condition: exactly as it wrote it, so an
+/// unquoted mixed-case name keeps folding the way it does there.
 fn qualifier(dialect: Dialect, j: &Joined) -> String {
-    match &j.table.alias {
-        Some(a) => quote_if_needed(dialect, a),
-        None => quote_if_needed(dialect, &j.table.name),
+    if j.table.written.is_empty() {
+        quote_if_needed(dialect, j.table.alias.as_deref().unwrap_or(&j.table.name))
+    } else {
+        j.table.written.clone()
     }
 }
 
@@ -139,13 +147,16 @@ fn condition(
 
 /// The items to offer after `JOIN`: each table a foreign key leads to, inserted with an
 /// alias when the statement uses them (or when it joins a table to itself) and its `ON`
-/// condition.
-pub fn join_items(dialect: Dialect, known: &[Joined]) -> Vec<Item> {
+/// condition. `all` is every table the statement names, resolved or not, whose names and
+/// aliases a new alias must not repeat.
+pub fn join_items(dialect: Dialect, known: &[Joined], all: &[TableRef]) -> Vec<Item> {
     let aliased = uses_aliases(known);
     // Only one suggestion is ever inserted, so they may share an alias.
     let taken: Vec<String> = known
         .iter()
-        .flat_map(|j| [Some(j.table.name.clone()), j.table.alias.clone()])
+        .map(|j| j.table)
+        .chain(all)
+        .flat_map(|t| [Some(t.name.clone()), t.alias.clone()])
         .flatten()
         .collect();
     let mut out: Vec<Item> = Vec::new();
@@ -155,17 +166,19 @@ pub fn join_items(dialect: Dialect, known: &[Joined]) -> Vec<Item> {
         let self_join = known
             .iter()
             .any(|j| j.table.name.eq_ignore_ascii_case(&target.name));
-        // A schema other than the known table's is written out.
-        let schema = (target.namespace.last() != from.object.namespace.last())
-            .then(|| target.namespace.last())
-            .flatten();
+        // The schema is written when it differs from the known table's, or when the
+        // statement wrote the known table's: the search path may not hold it.
+        let schema = (target.namespace.last() != from.object.namespace.last()
+            || from.table.schema.is_some())
+        .then(|| target.namespace.last())
+        .flatten();
         let mut written = String::new();
         if let Some(s) = schema {
             written.push_str(&quote_if_needed(dialect, s));
             written.push('.');
         }
         written.push_str(&quote_if_needed(dialect, &target.name));
-        let alias = (aliased || self_join).then(|| alias_for(&target.name, &taken));
+        let alias = (aliased || self_join).then(|| alias_for(dialect, &target.name, &taken));
         let new_name = alias
             .as_deref()
             .map_or_else(|| quote_if_needed(dialect, &target.name), |a| a.to_owned());
@@ -275,20 +288,26 @@ mod tests {
             schema: None,
             name: name.into(),
             alias: alias.map(Into::into),
+            written: alias.unwrap_or(name).into(),
         }
     }
 
     #[test]
     fn aliases_from_name_parts() {
-        assert_eq!(alias_for("order_items", &[]), "oi");
-        assert_eq!(alias_for("OrderItems", &[]), "oi");
-        assert_eq!(alias_for("users", &[]), "u");
-        assert_eq!(alias_for("users", &["u".into()]), "u2");
-        assert_eq!(alias_for("users", &["u".into(), "U2".into()]), "u3");
+        let pg = Dialect::Postgres;
+        assert_eq!(alias_for(pg, "order_items", &[]), "oi");
+        assert_eq!(alias_for(pg, "OrderItems", &[]), "oi");
+        assert_eq!(alias_for(pg, "users", &[]), "u");
+        assert_eq!(alias_for(pg, "users", &["u".into()]), "u2");
+        assert_eq!(alias_for(pg, "users", &["u".into(), "U2".into()]), "u3");
         // Never a keyword.
-        assert_eq!(alias_for("on_hand", &[]), "oh");
-        assert_eq!(alias_for("o_n", &[]), "on2");
-        assert_eq!(alias_for("_", &[]), "t");
+        assert_eq!(alias_for(pg, "on_hand", &[]), "oh");
+        assert_eq!(alias_for(pg, "o_n", &[]), "on2");
+        assert_eq!(
+            alias_for(Dialect::Mysql, "data_import_versions", &[]),
+            "div2"
+        );
+        assert_eq!(alias_for(pg, "_", &[]), "t");
     }
 
     #[test]
@@ -303,7 +322,7 @@ mod tests {
             foreign_keys: &fks,
             referenced_by: &refs,
         }];
-        let items = join_items(Dialect::Postgres, &known);
+        let items = join_items(Dialect::Postgres, &known, &[]);
         let inserts: Vec<&str> = items.iter().map(|i| i.insert.as_str()).collect();
         assert_eq!(
             inserts,
@@ -328,7 +347,7 @@ mod tests {
             foreign_keys: &fks,
             referenced_by: &[],
         }];
-        let items = join_items(Dialect::Postgres, &known);
+        let items = join_items(Dialect::Postgres, &known, &[]);
         assert_eq!(
             items[0].insert,
             "users ON users.id = orders.user_id AND users.org = orders.org"
@@ -350,9 +369,27 @@ mod tests {
             foreign_keys: &fks,
             referenced_by: &[],
         }];
-        let items = join_items(Dialect::Postgres, &known);
+        let items = join_items(Dialect::Postgres, &known, &[]);
         assert_eq!(items[0].insert, "staff s ON s.id = staff.boss_id");
         assert_eq!(items[1].insert, "audit.log ON log.id = staff.audit_id");
+    }
+
+    #[test]
+    fn keeps_qualifiers_as_written_and_avoids_every_name() {
+        let mut t = table("orders", Some("O"));
+        t.schema = Some("public".into());
+        let obj = object("orders");
+        let fks = [key("fk", &["user_id"], "users", &["id"])];
+        let known = [Joined {
+            table: &t,
+            object: &obj,
+            foreign_keys: &fks,
+            referenced_by: &[],
+        }];
+        // A CTE named `u` that did not resolve still takes its name.
+        let cte = table("u", None);
+        let items = join_items(Dialect::Postgres, &known, &[cte]);
+        assert_eq!(items[0].insert, "public.users u2 ON u2.id = O.user_id");
     }
 
     #[test]
@@ -366,7 +403,7 @@ mod tests {
             foreign_keys: &fks,
             referenced_by: &[],
         }];
-        let items = join_items(Dialect::Mysql, &known);
+        let items = join_items(Dialect::Mysql, &known, &[]);
         assert_eq!(items[0].insert, "products p ON p.id = ol.`Product Id`");
     }
 
@@ -414,6 +451,6 @@ mod tests {
             foreign_keys: &fks,
             referenced_by: &[],
         }];
-        assert!(join_items(Dialect::Postgres, &known).is_empty());
+        assert!(join_items(Dialect::Postgres, &known, &[]).is_empty());
     }
 }

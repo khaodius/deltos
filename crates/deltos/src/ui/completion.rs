@@ -245,6 +245,17 @@ fn connection_key(conn: &Arc<dyn Connection>) -> usize {
     Arc::as_ptr(conn) as *const () as usize
 }
 
+/// Drops what is known of `connection`'s columns, after its structure may have changed.
+pub fn forget_columns(connection: &str, cx: &mut App) {
+    if let Some(catalog) = cx.try_global::<Catalog>()
+        && catalog.connections.contains_key(connection)
+    {
+        cx.default_global::<Catalog>()
+            .connections
+            .remove(connection);
+    }
+}
+
 /// The columns and keys of `object`, already loaded, without starting a load.
 fn cached(
     connection: &str,
@@ -466,7 +477,7 @@ pub fn query_completer(
                 items.extend(schemas(namespaces, 2));
                 if analysis.joining {
                     joining = true;
-                    for t in &analysis.tables {
+                    for t in &analysis.tables[..analysis.tables_before] {
                         if let Some(object) = lookup(t.schema.as_deref(), &t.name) {
                             resolved.push((t.clone(), object));
                         }
@@ -499,7 +510,7 @@ pub fn query_completer(
             Want::General | Want::JoinCondition => {
                 let many = analysis.tables.len() > 1;
                 if analysis.want == Want::JoinCondition {
-                    for t in &analysis.tables {
+                    for t in &analysis.tables[..analysis.tables_before] {
                         if let Some(object) = lookup(t.schema.as_deref(), &t.name) {
                             resolved.push((t.clone(), object));
                         }
@@ -571,7 +582,7 @@ pub fn query_completer(
                     })
                     .collect();
                 if joining {
-                    items.extend(joins::join_items(dialect, &known));
+                    items.extend(joins::join_items(dialect, &known, &analysis.tables));
                 } else {
                     items.extend(joins::condition_items(dialect, &known));
                 }
@@ -647,55 +658,72 @@ const LINT_LOADS: usize = 8;
 struct TreeCatalog<'a> {
     namespaces: &'a [NamespaceNode],
     described: &'a dyn Fn(&ObjectRef) -> Option<Rc<Described>>,
+    /// Objects with rows by lowercase name, built on the first question: a check asks
+    /// about every name in the text, and a schema may hold thousands of tables.
+    index: RefCell<Option<HashMap<String, Vec<(&'a NamespaceNode, &'a ObjectRef)>>>>,
     /// Tables whose columns were asked for and are not loaded yet.
     missing: RefCell<Vec<ObjectRef>>,
 }
 
-impl TreeCatalog<'_> {
+impl<'a> TreeCatalog<'a> {
     /// The namespaces that hold tables: schemas where the database has them, else its
     /// databases.
-    fn holders(&self) -> impl Iterator<Item = &NamespaceNode> {
-        let schemas = self
-            .namespaces
+    fn holders(&self) -> impl Iterator<Item = &'a NamespaceNode> + use<'a> {
+        let namespaces = self.namespaces;
+        let schemas = namespaces
             .iter()
             .any(|n| n.namespace.kind == NamespaceKind::Schema);
-        self.namespaces
+        namespaces
             .iter()
             .filter(move |n| !schemas || n.namespace.kind != NamespaceKind::Database)
     }
 
-    fn find(&self, schema: Option<&str>, name: &str) -> Option<&ObjectRef> {
-        self.holders()
-            .filter(|n| {
-                schema.is_none_or(|s| {
-                    n.namespace
-                        .path
-                        .last()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(s))
-                })
+    fn in_schema(n: &NamespaceNode, schema: Option<&str>) -> bool {
+        schema.is_none_or(|s| {
+            n.namespace
+                .path
+                .last()
+                .is_some_and(|p| p.eq_ignore_ascii_case(s))
+        })
+    }
+
+    /// The objects named `name` in `schema`, or anywhere when it is not given.
+    fn matches(&self, schema: Option<&str>, name: &str) -> Vec<&'a ObjectRef> {
+        let mut index = self.index.borrow_mut();
+        let index = index.get_or_insert_with(|| {
+            let mut map: HashMap<String, Vec<(&'a NamespaceNode, &'a ObjectRef)>> = HashMap::new();
+            for n in self.holders() {
+                for o in n.objects.iter().flatten() {
+                    if o.object.kind.has_rows() {
+                        map.entry(o.object.name.to_lowercase())
+                            .or_default()
+                            .push((n, &o.object));
+                    }
+                }
+            }
+            map
+        });
+        index
+            .get(&name.to_lowercase())
+            .map(|found| {
+                found
+                    .iter()
+                    .filter(|(n, _)| Self::in_schema(n, schema))
+                    .map(|(_, o)| *o)
+                    .collect()
             })
-            .flat_map(|n| n.objects.iter().flatten())
-            .map(|o| &o.object)
-            .find(|o| o.kind.has_rows() && o.name.eq_ignore_ascii_case(name))
+            .unwrap_or_default()
     }
 }
 
 impl lint::Catalog for TreeCatalog<'_> {
     fn has_table(&self, schema: Option<&str>, name: &str) -> Option<bool> {
-        if self.find(schema, name).is_some() {
+        if !self.matches(schema, name).is_empty() {
             return Some(true);
         }
-        let mut places = self.holders().filter(|n| {
-            schema.is_none_or(|s| {
-                n.namespace
-                    .path
-                    .last()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(s))
-            })
-        });
         // Sure only when there is somewhere it could be and all of it is loaded.
         let mut any = false;
-        for n in places.by_ref() {
+        for n in self.holders().filter(|n| Self::in_schema(n, schema)) {
             if n.objects.is_none() || n.loading || n.error.is_some() {
                 return None;
             }
@@ -704,16 +732,27 @@ impl lint::Catalog for TreeCatalog<'_> {
         any.then_some(false)
     }
 
-    fn columns(&self, schema: Option<&str>, name: &str) -> Option<Vec<String>> {
-        let object = self.find(schema, name)?;
+    fn has_column(&self, schema: Option<&str>, table: &str, column: &str) -> Option<bool> {
+        // A name in more than one place may mean any of them, so nothing is said.
+        let found = self.matches(schema, table);
+        let [object] = found.as_slice() else {
+            return None;
+        };
         let Some(d) = (self.described)(object) else {
             let mut missing = self.missing.borrow_mut();
             if !missing.contains(object) {
-                missing.push(object.clone());
+                missing.push((*object).clone());
             }
             return None;
         };
-        Some(d.columns.iter().map(|(n, _)| n.clone()).collect())
+        if d.columns.is_empty() {
+            return None;
+        }
+        Some(
+            d.columns
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(column)),
+        )
     }
 }
 
@@ -741,6 +780,7 @@ pub fn query_linter(state: Entity<AppState>, connection: Rc<RefCell<Option<Strin
             let catalog = TreeCatalog {
                 namespaces: &session.namespaces,
                 described: &described,
+                index: RefCell::new(None),
                 missing: RefCell::new(Vec::new()),
             };
             let found = lint::lint_sql(text, dialect, statements, &catalog);

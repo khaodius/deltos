@@ -241,6 +241,15 @@ impl QueryPanel {
                 }
             }),
             cx.subscribe(&state, |this, state, e, cx| {
+                // Tables may have new columns or be gone; the checks read them afresh.
+                if let StateEvent::DataChanged {
+                    connection,
+                    structure: true,
+                } = e
+                {
+                    crate::ui::completion::forget_columns(connection, cx);
+                    this.editor.update(cx, |e, cx| e.refresh_completions(cx));
+                }
                 if let StateEvent::Sessions | StateEvent::ActiveSession = e {
                     // A tab opened before any connection follows the first one that opens.
                     if this.connection.is_none() {

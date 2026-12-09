@@ -206,6 +206,9 @@ pub struct Editor {
     lint_stale: bool,
     /// Whether checks were on at the last draw.
     lint_on: bool,
+    /// The text length and cursor of a request that found nothing while names were
+    /// loading: when they arrive with nothing typed since, the popup is tried again.
+    awaiting: Option<(usize, usize)>,
 }
 
 struct Layout {
@@ -241,6 +244,7 @@ impl Editor {
             diagnostics: Default::default(),
             lint_stale: true,
             lint_on: false,
+            awaiting: None,
         };
         this.reindex();
         this
@@ -438,6 +442,7 @@ impl Editor {
             editor: cx.entity().downgrade(),
         };
         let found = completer(&request, cx);
+        self.awaiting = found.is_none().then(|| (self.text.len(), self.cursor()));
         let keep = self.completion.as_ref().map(|m| m.selected_label());
         self.completion = found.and_then(|c| {
             let mut menu = CompletionMenu::new(c)?;
@@ -455,6 +460,12 @@ impl Editor {
         // What arrived may settle a check that was waiting for it.
         self.lint_stale = true;
         cx.notify();
+        if self.completion.is_none()
+            && self.awaiting.take() == Some((self.text.len(), self.cursor()))
+        {
+            self.complete(false, cx);
+            return;
+        }
         if self.completion.is_some() {
             let explicit = self.completion.as_ref().is_some_and(|m| m.explicit);
             self.complete(explicit, cx);

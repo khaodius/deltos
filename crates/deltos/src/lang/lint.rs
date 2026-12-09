@@ -14,7 +14,7 @@ use super::complete::{self, TableRef, TableSpan};
 use super::lex::{self, Kind, Token};
 
 /// Texts longer than this are not checked as they are typed.
-pub const MAX_TEXT: usize = 512 * 1024;
+pub const MAX_TEXT: usize = 256 * 1024;
 /// At most this many findings are kept, so a pasted dump stays cheap to draw.
 pub const MAX_FINDINGS: usize = 200;
 
@@ -40,8 +40,8 @@ pub trait Catalog {
     /// `Some(true)` when the table or view exists, `Some(false)` when every place it could
     /// be is loaded and it is in none of them, `None` when that cannot be told yet.
     fn has_table(&self, schema: Option<&str>, name: &str) -> Option<bool>;
-    /// The columns of a table, or `None` while they are not known.
-    fn columns(&self, schema: Option<&str>, name: &str) -> Option<Vec<String>>;
+    /// Whether the table has the column, or `None` while that is not known.
+    fn has_column(&self, schema: Option<&str>, table: &str, column: &str) -> Option<bool>;
 }
 
 /// A catalog that knows nothing, for text without a connection.
@@ -52,7 +52,7 @@ impl Catalog for NoCatalog {
     fn has_table(&self, _: Option<&str>, _: &str) -> Option<bool> {
         None
     }
-    fn columns(&self, _: Option<&str>, _: &str) -> Option<Vec<String>> {
+    fn has_column(&self, _: Option<&str>, _: &str, _: &str) -> Option<bool> {
         None
     }
 }
@@ -148,6 +148,20 @@ fn created_names(text: &str, dialect: Dialect) -> HashSet<String> {
 
 /// Names a `WITH` gives: `name AS (` and `name (columns) AS (`.
 fn cte_names(text: &str, code: &[&Token]) -> HashSet<String> {
+    // Where each opening bracket closes, found once.
+    let mut closes = vec![None; code.len()];
+    let mut open = Vec::new();
+    for (k, t) in code.iter().enumerate() {
+        match t.text(text) {
+            "(" => open.push(k),
+            ")" => {
+                if let Some(o) = open.pop() {
+                    closes[o] = Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut out = HashSet::new();
     for i in 0..code.len() {
         if !is_name(code[i]) {
@@ -155,34 +169,32 @@ fn cte_names(text: &str, code: &[&Token]) -> HashSet<String> {
         }
         let mut j = i + 1;
         if code.get(j).is_some_and(|t| t.text(text) == "(") {
-            let mut depth = 0;
-            while let Some(t) = code.get(j) {
-                match t.text(text) {
-                    "(" => depth += 1,
-                    ")" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
+            match closes[j] {
+                Some(c) => j = c + 1,
+                None => continue,
             }
-            j += 1;
         }
-        let as_then_paren = code.get(j).is_some_and(|t| lower(text, t) == "as")
-            && code.get(j + 1).is_some_and(|t| t.text(text) == "(");
+        let is_as = code.get(j).is_some_and(|t| lower(text, t) == "as");
         // `materialized` and `not materialized` may sit between AS and the bracket.
-        let as_then_mat = code.get(j).is_some_and(|t| lower(text, t) == "as")
-            && code
-                .get(j + 1)
-                .is_some_and(|t| matches!(lower(text, t).as_str(), "materialized" | "not"));
-        if as_then_paren || as_then_mat {
+        let then = code.get(j + 1).map(|t| lower(text, t));
+        if is_as && matches!(then.as_deref(), Some("(" | "materialized" | "not")) {
             out.insert(lex::unquote(code[i].text(text)).to_lowercase());
         }
     }
     out
+}
+
+/// Columns every table has without listing them.
+fn system_column(dialect: Dialect, column: &str) -> bool {
+    let c = column.to_ascii_lowercase();
+    match dialect {
+        Dialect::Postgres => matches!(
+            c.as_str(),
+            "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "oid"
+        ),
+        Dialect::Sqlite => matches!(c.as_str(), "rowid" | "oid" | "_rowid_"),
+        Dialect::Mysql => false,
+    }
 }
 
 /// Names that exist without being listed in a schema: catalogs every database keeps.
@@ -298,8 +310,12 @@ fn lint_statement(
                 _ => {}
             }
         }
-        // MySQL's `DELETE ... LIMIT n` and `UPDATE ... LIMIT n` touch at most n rows.
-        let limited = dialect == Dialect::Mysql && code.iter().any(|t| lower(text, t) == "limit");
+        // MySQL's `DELETE ... LIMIT n` and `UPDATE ... LIMIT n` touch at most n rows, and
+        // its `UPDATE a JOIN b ON ...` only the rows that join.
+        let limited = dialect == Dialect::Mysql
+            && code
+                .iter()
+                .any(|t| matches!(lower(text, t).as_str(), "limit" | "join"));
         if !has_where && !limited {
             let message = if verb == "update" {
                 "UPDATE without WHERE changes every row"
@@ -323,7 +339,11 @@ fn lint_statement(
             {
                 continue;
             }
-            if complete::clause_of(text, &code[..i]) == Some("set") {
+            // Assignments: `SET a = NULL`, and MySQL's `ON DUPLICATE KEY UPDATE a = NULL`.
+            if matches!(
+                complete::clause_of(text, &code[..i]),
+                Some("set" | "update")
+            ) {
                 continue;
             }
             let null = code[i + 1];
@@ -338,19 +358,19 @@ fn lint_statement(
     }
 
     // Tables and columns.
+    // Statements whose FROM and INTO name files, roles or streams rather than tables.
+    if matches!(
+        verb.as_str(),
+        "copy" | "grant" | "revoke" | "load" | "fetch" | "move" | "declare" | "comment"
+    ) {
+        return;
+    }
     let spans = complete::table_spans(text, &code, &(0..0));
     let ctes = cte_names(text, &code);
-    let select_into = verb == "select";
     for span in &spans {
         let t = &span.table;
         let lname = t.name.to_lowercase();
-        if span.call
-            || ctes.contains(&lname)
-            || created.contains(&lname)
-            || built_in(dialect, t)
-            || (span.after == "into"
-                && (select_into || matches!(lname.as_str(), "outfile" | "dumpfile")))
-        {
+        if span.call || ctes.contains(&lname) || created.contains(&lname) || built_in(dialect, t) {
             continue;
         }
         if catalog.has_table(t.schema.as_deref(), &t.name) == Some(false) {
@@ -416,14 +436,11 @@ fn lint_statement(
         if ctes.contains(&table.name.to_lowercase()) {
             continue;
         }
-        let Some(columns) = catalog.columns(table.schema.as_deref(), &table.name) else {
-            continue;
-        };
-        if columns.is_empty() {
+        let column = lex::unquote(c.text(text));
+        if system_column(dialect, &column) {
             continue;
         }
-        let column = lex::unquote(c.text(text));
-        if !columns.iter().any(|k| k.eq_ignore_ascii_case(&column)) {
+        if catalog.has_column(table.schema.as_deref(), &table.name, &column) == Some(false) {
             push(
                 out,
                 at(&c.range),
@@ -467,11 +484,11 @@ mod tests {
             }
             Some(self.tables.keys().any(|t| t.eq_ignore_ascii_case(name)))
         }
-        fn columns(&self, _: Option<&str>, name: &str) -> Option<Vec<String>> {
+        fn has_column(&self, _: Option<&str>, name: &str, column: &str) -> Option<bool> {
             self.tables
                 .iter()
                 .find(|(t, _)| t.eq_ignore_ascii_case(name))
-                .map(|(_, c)| c.clone())
+                .map(|(_, c)| c.iter().any(|k| k.eq_ignore_ascii_case(column)))
         }
     }
 
@@ -613,6 +630,31 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn keywords_that_look_like_table_words() {
+        let cat = Fake::with(&[("users", &["id", "name", "created"]), ("orders", &["id"])]);
+        assert!(
+            lint_with(
+                "select extract(year from u.created), trim(both ' ' from u.name) from users u \
+                 where u.id is distinct from 1 for update skip locked;\n\
+                 select * from only users;\n\
+                 copy users from stdin;\n\
+                 revoke select on users from reporting;\n\
+                 with t as (select 1) select * into backup from t;\n\
+                 select u.ctid, u.xmin from users u where u.id = 1",
+                &cat
+            )
+            .is_empty()
+        );
+        let text = "insert into orders (id) values (1) on duplicate key update id = null;\n\
+                    update orders o join users u on u.id = o.id set o.id = 1";
+        let ranges = split::statement_ranges(text, Language::Sql(Dialect::Mysql));
+        assert!(lint_sql(text, Dialect::Mysql, &ranges, &cat).is_empty());
+        // A real table after a function's FROM is still checked.
+        let found = lint_with("select extract(year from now()) from nope", &cat);
+        assert_eq!(found[0].0, "nope");
     }
 
     #[test]
