@@ -19,6 +19,7 @@ mod layout;
 mod presets;
 pub mod secrets;
 mod theme_file;
+pub mod vault;
 
 pub use graph::{GRAPH_VIEWS_KEPT, GraphMemory, GraphPlace};
 pub use layout::{

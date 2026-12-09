@@ -253,6 +253,11 @@ Logs go to standard error so they never mix into results.
   `~/.config/deltos/` on Linux and `%APPDATA%\khaodius\deltos\config\` on Windows.
 - Passwords are in the system keychain under the service `dev.khaodius.deltos`, never in the
   file.
+- Connections move between computers in an encrypted `.deltosvault` file
+  (`deltos-settings/src/vault.rs`): JSON with a header naming Argon2id and its costs, then the
+  connections and their keychain secrets sealed with AES-256-GCM under the derived key, the
+  header authenticated with them. Export is in the connection list's `…` menu; Import a file
+  recognizes the file and asks for its passphrase. Reading caps the costs a file may ask for.
 - Theme files are in `themes/` next to the settings.
 - A crash writes `crash.log` there too.
 - Query spill files go in the cache directory under `spill/`.

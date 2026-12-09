@@ -37,6 +37,7 @@ pub mod text_input;
 pub mod title_bar;
 pub mod transfer;
 pub mod tsv;
+pub mod vault_export;
 pub mod workspace;
 
 use gpui::{
