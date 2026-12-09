@@ -13,11 +13,15 @@
 //! session is not a write, and still works on it.
 
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use deltos_data::Connection;
 use gpui::{Context, Entity};
 
 use crate::state::{AppState, DEMO_ID};
+
+/// How long after a failed opening the next one is tried.
+const RETRY_AFTER: Duration = Duration::from_secs(15);
 
 /// What [`Aside::get`] has.
 pub enum Ready {
@@ -36,7 +40,8 @@ pub struct Aside {
     of: Option<(String, Weak<dyn Connection>)>,
     conn: Option<Arc<dyn Connection>>,
     opening: bool,
-    error: Option<String>,
+    /// The last opening's failure, and when it happened.
+    error: Option<(String, Instant)>,
 }
 
 impl Aside {
@@ -70,8 +75,12 @@ impl Aside {
         if let Some(c) = &self.conn {
             return Ready::Conn(c.clone());
         }
-        if let Some(e) = &self.error {
-            return Ready::Failed(e.clone());
+        // A failure (the server full, the network down a moment) is tried again after a
+        // while, so the panel recovers by itself.
+        match &self.error {
+            Some((e, at)) if at.elapsed() < RETRY_AFTER => return Ready::Failed(e.clone()),
+            Some(_) => self.error = None,
+            None => {}
         }
         // The demo runs in the app: it has no server to open a second connection to.
         if id == DEMO_ID {
@@ -100,7 +109,7 @@ impl Aside {
                 aside.opening = false;
                 match result {
                     Ok(conn) => aside.conn = Some(conn),
-                    Err(e) => aside.error = Some(e),
+                    Err(e) => aside.error = Some((e, Instant::now())),
                 }
                 ready(owner, cx);
             })

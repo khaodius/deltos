@@ -381,7 +381,10 @@ fn builds_urls_from_fields() {
         user: "app user".into(),
         password: Some("p@ss:word".into()),
         database: "shop".into(),
-        options: vec![("authSource".into(), "admin".into())],
+        options: vec![
+            ("authSource".into(), "admin".into()),
+            ("read_only".into(), "true".into()),
+        ],
         ..Default::default()
     };
     assert_eq!(

@@ -69,11 +69,11 @@ impl Table {
             parts.push(u.to_string());
         }
         if let Some(q) = statement {
-            let mut q: String = q.chars().take(80).collect();
-            if q.chars().count() >= 80 {
-                q.push('…');
+            let mut short: String = q.chars().take(80).collect();
+            if q.chars().count() > 80 {
+                short.push('…');
             }
-            parts.push(format!("“{q}”"));
+            parts.push(format!("“{short}”"));
         }
         parts.join(", ")
     }
@@ -130,6 +130,11 @@ pub struct MonitorPanel {
     error: Option<SharedString>,
     /// The generation of the refresh in flight.
     in_flight: Option<u64>,
+    /// Whether a stop is running. Refreshes wait for it, since both use the panel's
+    /// connection and a new statement there ends the one before.
+    stopping: bool,
+    /// Counts stops sent; a refresh that overlapped one is dropped.
+    stops: u64,
     aside: Aside,
     took: Option<Duration>,
     pending: Option<Pending>,
@@ -163,6 +168,8 @@ impl MonitorPanel {
             table: None,
             error: None,
             in_flight: None,
+            stopping: false,
+            stops: 0,
             aside: Aside::default(),
             took: None,
             pending: None,
@@ -265,7 +272,7 @@ impl MonitorPanel {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.stopping {
             return;
         }
         let Some((kind, version, _)) = self.session(cx) else {
@@ -286,10 +293,12 @@ impl MonitorPanel {
             }
         };
         let generation = self.generation;
+        let stops = self.stops;
         self.in_flight = Some(generation);
         let started = Instant::now();
+        let cancel = conn.cancel_handle();
         let job = cx.global::<Net>().run(async move {
-            tokio::time::timeout(RUN_LIMIT, async move {
+            let run = tokio::time::timeout(RUN_LIMIT, async move {
                 let options = ExecuteOptions {
                     batch_size: ROW_LIMIT,
                     namespace: None,
@@ -310,8 +319,18 @@ impl MonitorPanel {
                 rows.truncate(ROW_LIMIT as usize);
                 Ok(Table::new(columns, rows))
             })
-            .await
-            .unwrap_or_else(|_| Err(format!("No answer within {} s.", RUN_LIMIT.as_secs())))
+            .await;
+            match run {
+                Ok(result) => result,
+                Err(_) => {
+                    // Stop it on the server too, so the next refresh does not queue
+                    // behind it.
+                    if let Some(c) = cancel {
+                        let _ = c.cancel().await;
+                    }
+                    Err(format!("No answer within {} s.", RUN_LIMIT.as_secs()))
+                }
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -319,7 +338,7 @@ impl MonitorPanel {
                 if this.in_flight == Some(generation) {
                     this.in_flight = None;
                 }
-                if this.generation != generation {
+                if this.generation != generation || this.stops != stops {
                     return;
                 }
                 this.took = Some(started.elapsed());
@@ -376,12 +395,27 @@ impl MonitorPanel {
         let id = self.connection.clone();
         let conn = match self.aside.get(&self.state, &id, Self::opened, cx) {
             Ready::Conn(c) if !read_only => c,
+            Ready::Opening => {
+                // Kept, so the person can confirm again in a moment.
+                self.pending = Some(p);
+                self.note =
+                    Some("Opening the monitor's connection; confirm again in a moment.".into());
+                cx.notify();
+                return;
+            }
+            Ready::Failed(e) => {
+                self.note = Some(format!("Could not open the monitor's connection: {e}").into());
+                cx.notify();
+                return;
+            }
             _ => {
                 self.note = Some("The connection is not open.".into());
                 cx.notify();
                 return;
             }
         };
+        self.stopping = true;
+        self.stops = self.stops.wrapping_add(1);
         let what = match p.stop {
             Stop::Statement => "Cancel",
             Stop::Session => "End",
@@ -414,6 +448,7 @@ impl MonitorPanel {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
+                this.stopping = false;
                 this.note = Some(match result {
                     Some(Ok(true)) => format!("{what} {id}: done.").into(),
                     Some(Ok(false)) => {
@@ -477,7 +512,10 @@ impl MonitorPanel {
         });
         let reload = icon_button("monitor-reload", Icon::Refresh, t)
             .tooltip(|_, cx| Tooltip::view("Refresh now", cx))
-            .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.aside.retry();
+                this.load(cx)
+            }));
         div()
             .flex_none()
             .px(px(10.))

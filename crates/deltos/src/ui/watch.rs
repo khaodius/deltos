@@ -330,11 +330,15 @@ impl WatchPanel {
                 return;
             }
         };
+        // MongoDB has no read-only session, and the demo shares the session's
+        // connection: the client-side guard refuses writes there too.
+        let conn = crate::safety::guard(conn, true);
+        let cancel = conn.cancel_handle();
         let started = Instant::now();
         let generation = self.generation;
         self.in_flight = Some(generation);
         let job = cx.global::<Net>().run(async move {
-            tokio::time::timeout(RUN_LIMIT, async move {
+            let run = tokio::time::timeout(RUN_LIMIT, async move {
                 let options = ExecuteOptions {
                     batch_size: 1,
                     namespace: None,
@@ -353,13 +357,20 @@ impl WatchPanel {
                 let value = first.and_then(|r| r.first().cloned());
                 Ok((column, value))
             })
-            .await
-            .unwrap_or_else(|_| {
-                Err(format!(
-                    "No answer within {} s; trying again.",
-                    RUN_LIMIT.as_secs()
-                ))
-            })
+            .await;
+            match run {
+                Ok(result) => result,
+                Err(_) => {
+                    // Stop it on the server too, so the next run does not queue behind it.
+                    if let Some(c) = cancel {
+                        let _ = c.cancel().await;
+                    }
+                    Err(format!(
+                        "No answer within {} s; trying again.",
+                        RUN_LIMIT.as_secs()
+                    ))
+                }
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;

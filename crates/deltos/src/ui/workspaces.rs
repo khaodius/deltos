@@ -174,8 +174,19 @@ pub fn open(workspace: &Entity<Workspace>, name: &str, cx: &mut App) {
     workspace.update(cx, |w, cx| {
         w.sync_query_text(cx);
         let mut layout = saved.arrange(&w.layout);
-        // Tables with staged changes and query tabs with text of their own stay open,
-        // with the workspace's documents.
+        // Tables with staged changes, query tabs with text that no saved workspace has
+        // (so switching between workspaces does not pile up their queries), and
+        // Settings when it is open (a workspace may be opened from there) stay, with the
+        // workspace's documents.
+        let saved_queries: Vec<PanelKind> = state
+            .read(cx)
+            .settings
+            .workspaces
+            .iter()
+            .flat_map(|s| s.layout.panels.iter())
+            .filter(|p| matches!(p.kind, PanelKind::Query { .. }))
+            .map(|p| p.kind.clone())
+            .collect();
         let staged: Vec<SavedPanel> = w
             .layout
             .panels
@@ -184,8 +195,9 @@ pub fn open(workspace: &Entity<Workspace>, name: &str, cx: &mut App) {
             .filter(|p| match (&p.kind, w.view(p.id)) {
                 (_, Some(PanelView::Table(t))) => t.read(cx).pending_count(cx) > 0,
                 (PanelKind::Query { text, .. }, _) => {
-                    !text.trim().is_empty() && !layout.panels.iter().any(|q| q.kind == p.kind)
+                    !text.trim().is_empty() && !saved_queries.contains(&p.kind)
                 }
+                (PanelKind::Settings, _) => true,
                 _ => false,
             })
             .cloned()
