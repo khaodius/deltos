@@ -223,6 +223,7 @@ and imports are off. Other screens:
 - `DELTOS_DEMO=wide`: the 300 column table.
 - `DELTOS_DEMO=popout`: the inspector in its own window.
 - `DELTOS_DEMO=graph`: the graph, opened on the `orders` table's `user_id` column.
+- `DELTOS_DEMO=lint`: a query tab with mistakes underlined and the joins offered after a `JOIN`.
 
 The demo starts from the default layout and never writes settings.
 

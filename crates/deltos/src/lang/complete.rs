@@ -21,6 +21,8 @@ pub enum ItemKind {
     Method,
     /// A saved query, which replaces what was typed with its text.
     Snippet,
+    /// A table to join together with the condition that joins it, from a foreign key.
+    Join,
 }
 
 /// One entry of the popup.
@@ -78,6 +80,9 @@ pub enum Want {
     Member { qualifier: Vec<String> },
     /// Anywhere else: the statement's columns, keywords and functions.
     General,
+    /// Right after the `ON` of a join: what [`Want::General`] offers, led by the
+    /// conditions the foreign keys between the joined tables give.
+    JoinCondition,
     /// After `db.` in the MongoDB shell.
     Collections,
     /// After `db.name.`.
@@ -94,6 +99,9 @@ pub struct Analysis {
     pub want: Want,
     /// Every table the statement names, with its alias.
     pub tables: Vec<TableRef>,
+    /// Tables are wanted right after a `JOIN`, so a table joined along a foreign key,
+    /// with its condition, fits too.
+    pub joining: bool,
 }
 
 impl Analysis {
@@ -102,6 +110,7 @@ impl Analysis {
             prefix: cursor..cursor,
             want: Want::Nothing,
             tables: Vec::new(),
+            joining: false,
         }
     }
 }
@@ -204,23 +213,30 @@ pub fn analyze_sql(text: &str, cursor: usize, dialect: Dialect) -> Analysis {
             prefix,
             want: Want::Member { qualifier },
             tables,
+            joining: false,
         };
     }
 
+    let last = before
+        .last()
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| word(t));
     let want = match before.last() {
         Some(t) if t.kind == Kind::Word && TABLE_WORDS.contains(&word(t).as_str()) => Want::Tables,
         Some(t) if t.text(text) == "," && clause_of(text, &before) == Some("from") => Want::Tables,
+        _ if last.as_deref() == Some("on") && tables.len() > 1 => Want::JoinCondition,
         _ => Want::General,
     };
     Analysis {
         prefix,
+        joining: want == Want::Tables && last.as_deref() == Some("join"),
         want,
         tables,
     }
 }
 
 /// The nearest clause keyword before the end of `before`, at the same bracket depth.
-fn clause_of(text: &str, before: &[&Token]) -> Option<&'static str> {
+pub(crate) fn clause_of(text: &str, before: &[&Token]) -> Option<&'static str> {
     const CLAUSES: &[&str] = &[
         "select",
         "from",
@@ -260,6 +276,26 @@ fn clause_of(text: &str, before: &[&Token]) -> Option<&'static str> {
 /// `JOIN`, `UPDATE` and `INTO`, each with the alias that follows it. The word being
 /// typed is left out, since it is not a name yet.
 fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRef> {
+    table_spans(text, code, typing)
+        .into_iter()
+        .map(|s| s.table)
+        .collect()
+}
+
+/// A table reference with where it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSpan {
+    pub table: TableRef,
+    /// The name with its schema, without the alias.
+    pub range: Range<usize>,
+    /// The word that introduced it: `from`, `join`, `into` or `update`.
+    pub after: &'static str,
+    /// Followed by `(` after `FROM` or `JOIN`: a function that returns rows, not a table.
+    pub call: bool,
+}
+
+/// [`table_refs`] with the place of each name, for checks that point at it.
+pub fn table_spans(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableSpan> {
     let mut out = Vec::new();
     let lower = |t: &Token| t.text(text).to_ascii_lowercase();
     let is_name = |t: &Token| {
@@ -269,14 +305,18 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
     let mut i = 0;
     while i < code.len() {
         let w = lower(code[i]);
-        let trigger = code[i].kind == Kind::Word && TABLE_WORDS[..4].contains(&w.as_str());
+        let after = match TABLE_WORDS[..4].iter().find(|t| **t == w) {
+            Some(t) if code[i].kind == Kind::Word => *t,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
         i += 1;
-        if !trigger {
-            continue;
-        }
         loop {
             // A name: parts joined by dots.
             let mut parts = Vec::new();
+            let mut range: Option<Range<usize>> = None;
             while i < code.len() && is_name(code[i]) {
                 if code[i].kind == Kind::Word
                     && parts.is_empty()
@@ -285,6 +325,8 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
                     break;
                 }
                 parts.push(lex::unquote(code[i].text(text)));
+                let r = code[i].range.clone();
+                range = Some(range.map_or(r.clone(), |p| p.start..r.end));
                 i += 1;
                 if i < code.len() && code[i].text(text) == "." {
                     i += 1;
@@ -292,8 +334,12 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
                     break;
                 }
             }
-            let Some(name) = parts.pop() else { break };
+            let (Some(name), Some(range)) = (parts.pop(), range) else {
+                break;
+            };
             let schema = parts.pop();
+            let call = matches!(after, "from" | "join")
+                && code.get(i).is_some_and(|t| t.text(text) == "(");
             // An alias, with or without AS.
             let mut alias = None;
             if i < code.len() && lower(code[i]) == "as" {
@@ -307,12 +353,17 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
                 alias = Some(lex::unquote(code[i].text(text)));
                 i += 1;
             }
-            out.push(TableRef {
-                schema,
-                name,
-                alias,
+            out.push(TableSpan {
+                table: TableRef {
+                    schema,
+                    name,
+                    alias,
+                },
+                range,
+                after,
+                call,
             });
-            if w == "from" && i < code.len() && code[i].text(text) == "," {
+            if after == "from" && i < code.len() && code[i].text(text) == "," {
                 i += 1;
                 continue;
             }
@@ -365,6 +416,7 @@ pub fn analyze_mongo(text: &str, cursor: usize) -> Analysis {
             prefix,
             want: Want::Nothing,
             tables: Vec::new(),
+            joining: false,
         };
     };
     let before = before.trim_end();
@@ -406,6 +458,7 @@ pub fn analyze_mongo(text: &str, cursor: usize) -> Analysis {
         prefix,
         want,
         tables: Vec::new(),
+        joining: false,
     }
 }
 
@@ -921,6 +974,41 @@ mod tests {
             }
         );
         assert_eq!(a.tables[0].name, "My Table");
+    }
+
+    #[test]
+    fn joins_and_their_conditions() {
+        let (a, _) = sql("select * from orders o join |");
+        assert!(a.joining);
+        let (a, _) = sql("select * from orders o left join us|");
+        assert!(a.joining);
+        let (a, _) = sql("select * from |");
+        assert!(!a.joining);
+        let (a, _) = sql("select * from orders o join users u on |");
+        assert_eq!(a.want, Want::JoinCondition);
+        assert_eq!(a.tables.len(), 2);
+        // ON with a single table is not a join condition.
+        let (a, _) = sql("select * from orders on |");
+        assert_eq!(a.want, Want::General);
+    }
+
+    #[test]
+    fn spans_mark_calls_and_place_names() {
+        let text = "select * from public.orders o, generate_series(1, 2) g join users on true";
+        let tokens = lex::tokens(text, Dialect::Postgres);
+        let code: Vec<&Token> = tokens.iter().filter(|t| t.is_code()).collect();
+        let spans = table_spans(text, &code, &(0..0));
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&text[spans[0].range.clone()], "public.orders");
+        assert!(!spans[0].call);
+        assert!(spans[1].call);
+        assert_eq!(spans[2].after, "join");
+        assert_eq!(&text[spans[2].range.clone()], "users");
+        // A column list after INTO is not a call.
+        let text = "insert into t (a) values (1)";
+        let tokens = lex::tokens(text, Dialect::Postgres);
+        let code: Vec<&Token> = tokens.iter().filter(|t| t.is_code()).collect();
+        assert!(!table_spans(text, &code, &(0..0))[0].call);
     }
 
     #[test]

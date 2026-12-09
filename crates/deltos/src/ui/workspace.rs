@@ -769,7 +769,8 @@ impl Workspace {
     /// `DELTOS_DEMO`: opens the demo connection and a screen to look at. `settings` opens
     /// Settings, `connections` the connection list, `wide` the 300 column table, `query`
     /// a query tab that runs at once, `popout` the big table with the inspector in its own
-    /// window, `graph` the graph on the orders table's `user_id` column; anything else
+    /// window, `graph` the graph on the orders table's `user_id` column, `lint` a query tab
+    /// with mistakes underlined and joins offered; anything else
     /// opens the 50 million row table.
     pub fn start_demo(&mut self, screen: &str, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| s.open_demo(cx));
@@ -787,6 +788,10 @@ impl Workspace {
                 connection: Some(connection),
                 text: "SELECT * FROM orders LIMIT 100000;\n\n-- Ctrl+Enter runs the statement at the cursor.\nSELECT COUNT(*) FROM users;".into(),
             },
+            "lint" => PanelKind::Query {
+                connection: Some(connection),
+                text: "SELECT o.id, u.nam FROM orders o JOIN users u ON u.id = o.user_id\nWHERE o.status = NULL;\n\nDELETE FROM orders;\n\nSELECT * FROM orders o JOIN ".into(),
+            },
             "wide" => PanelKind::Table {
                 connection,
                 object: object("public", "events_wide", deltos_data::ObjectKind::Table),
@@ -796,7 +801,7 @@ impl Workspace {
                 object: object("public", "orders", deltos_data::ObjectKind::Table),
             },
         };
-        let run = matches!(kind, PanelKind::Query { .. });
+        let run = matches!(kind, PanelKind::Query { .. }) && screen == "query";
         let graph = match &kind {
             PanelKind::Table { connection, object } if screen == "graph" => Some((
                 connection.clone(),
@@ -815,6 +820,15 @@ impl Workspace {
         if screen == "popout" {
             // A torn-off inspector, to see a floating panel window.
             self.pop_out(deltos_settings::INSPECTOR_PANEL, None, false, cx);
+        }
+        if screen == "lint"
+            && let Some(q) = self.views.values().find_map(|v| match v {
+                PanelView::Query(q) => Some(q.clone()),
+                _ => None,
+            })
+        {
+            // The checks on a few mistakes, and the joins offered after the last JOIN.
+            q.update(cx, |q, cx| q.show_completions(cx));
         }
         if run {
             let query = self.views.values().find_map(|v| match v {

@@ -15,9 +15,10 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::lang::lint::{Diagnostic, Severity};
 use crate::lang::{self, Language};
 use crate::theme::{Theme, theme};
-use crate::ui::completion::{Completer, CompletionMenu, Request};
+use crate::ui::completion::{Completer, CompletionMenu, Linter, Request};
 
 actions!(
     editor,
@@ -198,6 +199,13 @@ pub struct Editor {
     statements: Vec<Range<usize>>,
     completer: Option<Completer>,
     completion: Option<CompletionMenu>,
+    linter: Option<Linter>,
+    /// The linter's findings for the text, in order.
+    diagnostics: std::rc::Rc<Vec<Diagnostic>>,
+    /// The text changed since the last check, or what it depends on did.
+    lint_stale: bool,
+    /// Whether checks were on at the last draw.
+    lint_on: bool,
 }
 
 struct Layout {
@@ -229,6 +237,10 @@ impl Editor {
             statements: Vec::new(),
             completer: None,
             completion: None,
+            linter: None,
+            diagnostics: Default::default(),
+            lint_stale: true,
+            lint_on: false,
         };
         this.reindex();
         this
@@ -271,12 +283,48 @@ impl Editor {
         if self.language != language {
             self.language = language;
             self.reindex();
-            cx.notify();
         }
+        // The connection may have changed with it, and with it what the names mean.
+        self.lint_stale = true;
+        cx.notify();
     }
 
     pub fn set_completer(&mut self, completer: Completer) {
         self.completer = Some(completer);
+    }
+
+    pub fn set_linter(&mut self, linter: Linter) {
+        self.linter = Some(linter);
+        self.lint_stale = true;
+    }
+
+    /// The finding under the cursor, the worst first, if there is one.
+    pub fn diagnostic_at_cursor(&self) -> Option<&Diagnostic> {
+        let at = self.cursor();
+        self.diagnostics
+            .iter()
+            .filter(|d| d.range.start <= at && at <= d.range.end)
+            .filter(|d| !(d.name && d.range.end == at))
+            .max_by_key(|d| d.severity)
+    }
+
+    /// Checks the text again when it or the setting changed since the last check.
+    fn run_linter(&mut self, cx: &mut Context<Self>) {
+        let Some(linter) = self.linter.clone() else {
+            return;
+        };
+        let on = (linter.enabled)(cx);
+        if on == self.lint_on && !self.lint_stale {
+            return;
+        }
+        self.lint_on = on;
+        self.lint_stale = false;
+        self.diagnostics = if on {
+            let weak = cx.entity().downgrade();
+            std::rc::Rc::new((linter.check)(&self.text, &self.statements, &weak, cx))
+        } else {
+            Default::default()
+        };
     }
 
     /// The selected range, which may be empty.
@@ -366,6 +414,7 @@ impl Editor {
             }
         }
         self.statements = lang::split::statement_ranges(&self.text, self.language);
+        self.lint_stale = true;
     }
 
     // ---- completion -------------------------------------------------------------------
@@ -403,6 +452,9 @@ impl Editor {
     /// Runs the completer again for an open popup, as when the columns it waited for
     /// arrive.
     pub fn refresh_completions(&mut self, cx: &mut Context<Self>) {
+        // What arrived may settle a check that was waiting for it.
+        self.lint_stale = true;
+        cx.notify();
         if self.completion.is_some() {
             let explicit = self.completion.as_ref().is_some_and(|m| m.explicit);
             self.complete(explicit, cx);
@@ -835,6 +887,29 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.plain {
+            self.run_linter(cx);
+        }
+        // A name the cursor is at the end of may still be being typed.
+        let cursor_at = self.cursor();
+        let diagnostics: std::rc::Rc<Vec<Diagnostic>> = if self
+            .diagnostics
+            .iter()
+            .any(|d| d.name && d.range.end == cursor_at)
+        {
+            std::rc::Rc::new(
+                self.diagnostics
+                    .iter()
+                    .filter(|d| !(d.name && d.range.end == cursor_at))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            self.diagnostics.clone()
+        };
+        let hint = self
+            .diagnostic_at_cursor()
+            .map(|d| (d.severity, SharedString::from(d.message.clone())));
         let t = theme(cx).clone();
         let entity = cx.entity();
         let line_height = (t.editor_size * 1.55).round();
@@ -963,6 +1038,55 @@ impl Render for Editor {
                         ));
                     }
                     let _ = line_shaped.paint(point(text_left, y), lh, window, cx);
+                    // Findings on this line: a wavy line under the text and a mark in
+                    // the gutter. There are at most a few hundred.
+                    let mut worst: Option<Severity> = None;
+                    for d in diagnostics
+                        .iter()
+                        .filter(|d| d.range.start <= end && d.range.end >= start)
+                    {
+                        let color = match d.severity {
+                            Severity::Error => t.danger,
+                            Severity::Warning => t.warning,
+                        };
+                        let a = d.range.start.max(start) - start;
+                        let b = d.range.end.min(end).saturating_sub(start).max(a);
+                        let x0 = line_shaped.x_for_index(a);
+                        let x1 = line_shaped.x_for_index(b).max(x0 + px(4.));
+                        // A wave of short steps, two pixels each.
+                        let mut x = x0;
+                        let mut up = false;
+                        while x < x1 {
+                            let step = px(2.).min(x1 - x);
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(
+                                        text_left + x,
+                                        y + lh - if up { px(3.) } else { px(2.) },
+                                    ),
+                                    size: size(step, px(1.)),
+                                },
+                                color,
+                            ));
+                            x += step;
+                            up = !up;
+                        }
+                        worst = worst.max(Some(d.severity));
+                    }
+                    if let Some(w) = worst
+                        && !plain
+                    {
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(bounds.left() + px(2.), y + px(3.)),
+                                size: size(px(2.), lh - px(6.)),
+                            },
+                            match w {
+                                Severity::Error => t.danger,
+                                Severity::Warning => t.warning,
+                            },
+                        ));
+                    }
                     if focused && line == cursor_line && selected.is_empty() {
                         let x = line_shaped.x_for_index(cursor - start);
                         window.paint_quad(fill(
@@ -1238,6 +1362,25 @@ impl Render for Editor {
                 cx.notify();
             }))
             .child(painter)
+            .children(hint.map(|(severity, message)| {
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .bottom(px(6.))
+                    .max_w(px(420.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .bg(t.floating)
+                    .border_1()
+                    .border_color(match severity {
+                        Severity::Error => t.danger,
+                        Severity::Warning => t.warning,
+                    })
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(message)
+            }))
             .children(popup)
     }
 }

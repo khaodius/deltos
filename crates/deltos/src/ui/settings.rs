@@ -1622,6 +1622,13 @@ impl SettingsPanel {
                 t,
             ))
             .child(toggle_row(
+                "Check SQL while typing",
+                Some("Underline unclosed strings and brackets, UPDATE or DELETE without WHERE, comparisons with NULL, and unknown tables and columns"),
+                ("lint", e.lint),
+                pick(|s| s.editor.lint = !s.editor.lint),
+                t,
+            ))
+            .child(toggle_row(
                 "Uppercase keywords when formatting",
                 None,
                 ("format-uppercase", e.format_uppercase),

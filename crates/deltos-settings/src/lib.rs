@@ -534,6 +534,10 @@ pub struct Editor {
     pub highlight: bool,
     /// Offers tables, columns and keywords in a popup while typing.
     pub autocomplete: bool,
+    /// Underlines likely mistakes in SQL while typing: unclosed strings and brackets,
+    /// `UPDATE` or `DELETE` without `WHERE`, comparisons with `NULL`, and tables and
+    /// columns the connection does not have.
+    pub lint: bool,
     /// Format SQL writes keywords in uppercase.
     pub format_uppercase: bool,
     /// Empties the editor once everything it ran has succeeded. A run that fails keeps
@@ -551,6 +555,7 @@ impl Default for Editor {
             wrap: false,
             highlight: true,
             autocomplete: true,
+            lint: true,
             format_uppercase: true,
             clear_after_run: true,
         }

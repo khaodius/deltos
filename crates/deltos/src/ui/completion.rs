@@ -9,13 +9,15 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use deltos_data::{Connection, ObjectKind, ObjectRef};
+use deltos_data::{Connection, ForeignKey, NamespaceKind, ObjectKind, ObjectRef};
 use gpui::{
     AnyElement, App, Entity, FontWeight, Global, IntoElement, Pixels, Point, SharedString,
     WeakEntity, div, prelude::*, px,
 };
 
-use crate::lang::complete::{self, Item, ItemKind, Want};
+use crate::lang::complete::{self, Item, ItemKind, TableRef, Want};
+use crate::lang::joins::{self, Joined};
+use crate::lang::lint::{self, Diagnostic};
 use crate::lang::{Dialect, Language};
 use crate::net::Net;
 use crate::state::{AppState, NamespaceNode};
@@ -202,6 +204,7 @@ fn kind_icon(kind: ItemKind) -> Option<Icon> {
         ItemKind::Schema => Icon::Schema,
         ItemKind::Function | ItemKind::Method => Icon::Function,
         ItemKind::Snippet => Icon::Code,
+        ItemKind::Join => Icon::Link,
         ItemKind::Keyword => return None,
     })
 }
@@ -211,8 +214,17 @@ fn kind_icon(kind: ItemKind) -> Option<Icon> {
 enum Columns {
     /// Editors to tell when the list arrives.
     Loading(Vec<WeakEntity<Editor>>),
-    Ready(Rc<[(String, String)]>),
+    Ready(Rc<Described>),
     Failed,
+}
+
+/// What completion keeps of a described object.
+#[derive(Default)]
+pub struct Described {
+    /// Name and type.
+    pub columns: Vec<(String, String)>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub referenced_by: Vec<ForeignKey>,
 }
 
 /// Columns by object, per open connection.
@@ -233,15 +245,32 @@ fn connection_key(conn: &Arc<dyn Connection>) -> usize {
     Arc::as_ptr(conn) as *const () as usize
 }
 
-/// The columns of `object` (name and type), or `None` while they load. A first request
-/// starts loading and tells `editor` when they are there.
+/// The columns and keys of `object`, already loaded, without starting a load.
+fn cached(
+    connection: &str,
+    conn: &Arc<dyn Connection>,
+    object: &ObjectRef,
+    cx: &App,
+) -> Option<Rc<Described>> {
+    let entry = cx.try_global::<Catalog>()?.connections.get(connection)?;
+    if entry.key != connection_key(conn) {
+        return None;
+    }
+    match entry.columns.get(object)? {
+        Columns::Ready(d) => Some(d.clone()),
+        _ => None,
+    }
+}
+
+/// The columns and keys of `object`, or `None` while they load. A first request starts
+/// loading and tells `editor` when they are there.
 fn columns_of(
     connection: &str,
     conn: &Arc<dyn Connection>,
     object: &ObjectRef,
     editor: &WeakEntity<Editor>,
     cx: &mut App,
-) -> Option<Rc<[(String, String)]>> {
+) -> Option<Rc<Described>> {
     let key = connection_key(conn);
     let catalog = cx.default_global::<Catalog>();
     let entry = catalog
@@ -257,7 +286,7 @@ fn columns_of(
     }
     match entry.columns.get_mut(object) {
         Some(Columns::Ready(list)) => return Some(list.clone()),
-        Some(Columns::Failed) => return Some(Rc::from(Vec::new())),
+        Some(Columns::Failed) => return Some(Rc::new(Described::default())),
         Some(Columns::Loading(waiting)) => {
             if !waiting.iter().any(|w| w == editor) {
                 waiting.push(editor.clone());
@@ -278,13 +307,15 @@ fn columns_of(
         let result = job.await;
         cx.update(|cx| {
             let ready = match result {
-                Some(Ok(info)) => Columns::Ready(
-                    info.columns
+                Some(Ok(info)) => Columns::Ready(Rc::new(Described {
+                    columns: info
+                        .columns
                         .into_iter()
                         .map(|c| (c.name, c.type_name))
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
+                        .collect(),
+                    foreign_keys: info.foreign_keys,
+                    referenced_by: info.referenced_by,
+                })),
                 _ => Columns::Failed,
             };
             let catalog = cx.default_global::<Catalog>();
@@ -354,8 +385,14 @@ pub fn query_completer(
         };
         let prefix = &piece[analysis.prefix.clone()];
         let replace = base + analysis.prefix.start..base + analysis.prefix.end;
+        // Joins open the popup on their own right after `JOIN ` and `ON `, offering only
+        // the foreign-key joins (see below).
+        let join_only = !request.explicit
+            && prefix.is_empty()
+            && (analysis.joining || analysis.want == Want::JoinCondition);
         if !request.explicit
             && prefix.is_empty()
+            && !join_only
             && !matches!(analysis.want, Want::Member { .. })
             && !matches!(
                 analysis.want,
@@ -416,11 +453,25 @@ pub fn query_completer(
         let mut items: Vec<Item> = Vec::new();
         // Tables whose columns to offer: (table, priority, name the table in the detail).
         let mut wanted: Vec<(ObjectRef, u8, bool)> = Vec::new();
+        // The statement's tables for join suggestions, when the cursor is after JOIN or ON.
+        let mut resolved: Vec<(TableRef, ObjectRef)> = Vec::new();
+        let mut joining = false;
         match &analysis.want {
             Want::Nothing => return None,
             Want::Tables => {
-                items.extend(table_items(&mut objects(), 0));
+                items.extend(table_items(
+                    &mut objects(),
+                    if analysis.joining { 1 } else { 0 },
+                ));
                 items.extend(schemas(namespaces, 2));
+                if analysis.joining {
+                    joining = true;
+                    for t in &analysis.tables {
+                        if let Some(object) = lookup(t.schema.as_deref(), &t.name) {
+                            resolved.push((t.clone(), object));
+                        }
+                    }
+                }
             }
             Want::Member { qualifier } => {
                 let table = complete::resolve(&analysis.tables, qualifier)
@@ -445,8 +496,15 @@ pub fn query_completer(
                     ));
                 }
             }
-            Want::General => {
+            Want::General | Want::JoinCondition => {
                 let many = analysis.tables.len() > 1;
+                if analysis.want == Want::JoinCondition {
+                    for t in &analysis.tables {
+                        if let Some(object) = lookup(t.schema.as_deref(), &t.name) {
+                            resolved.push((t.clone(), object));
+                        }
+                    }
+                }
                 for t in &analysis.tables {
                     if let Some(object) = lookup(t.schema.as_deref(), &t.name) {
                         wanted.push((object, 0, many));
@@ -484,19 +542,47 @@ pub fn query_completer(
             ),
         }
         if let Some(extra) = &extra
-            && matches!(analysis.want, Want::General)
+            && matches!(analysis.want, Want::General | Want::JoinCondition)
             && !prefix.is_empty()
         {
             items.extend(extra(connection.as_deref(), cx));
         }
         let prefix = prefix.to_owned();
         // Columns last: asking for them may start loading them, which needs the app.
+        if let (Some(id), Some(conn)) = (connection.as_deref(), conn.as_ref())
+            && !resolved.is_empty()
+        {
+            // Every table must be described before joins can be offered; the editor is
+            // told when the last one arrives.
+            let described: Vec<Option<Rc<Described>>> = resolved
+                .iter()
+                .map(|(_, o)| columns_of(id, conn, o, &request.editor, cx))
+                .collect();
+            if described.iter().all(Option::is_some) {
+                let described: Vec<Rc<Described>> = described.into_iter().flatten().collect();
+                let known: Vec<Joined> = resolved
+                    .iter()
+                    .zip(&described)
+                    .map(|((t, o), d)| Joined {
+                        table: t,
+                        object: o,
+                        foreign_keys: &d.foreign_keys,
+                        referenced_by: &d.referenced_by,
+                    })
+                    .collect();
+                if joining {
+                    items.extend(joins::join_items(dialect, &known));
+                } else {
+                    items.extend(joins::condition_items(dialect, &known));
+                }
+            }
+        }
         if let (Some(id), Some(conn)) = (connection.as_deref(), conn.as_ref()) {
             for (object, priority, with_table) in wanted {
                 let Some(list) = columns_of(id, conn, &object, &request.editor, cx) else {
                     continue;
                 };
-                items.extend(list.iter().map(|(name, ty)| {
+                items.extend(list.columns.iter().map(|(name, ty)| {
                     let detail = if with_table {
                         format!("{ty} · {}", object.name)
                     } else {
@@ -508,7 +594,17 @@ pub fn query_completer(
                 }));
             }
         }
-        let items = complete::rank(&prefix, items, LIMIT);
+        if join_only {
+            items.retain(|i| i.kind == ItemKind::Join);
+            if items.is_empty() {
+                return None;
+            }
+        }
+        let mut items = complete::rank(&prefix, items, LIMIT);
+        // After JOIN and ON the joins the keys give lead, whatever their length.
+        if joining || analysis.want == Want::JoinCondition {
+            items.sort_by_key(|i| i.kind != ItemKind::Join);
+        }
         // Typing a whole word that is the only match needs no popup.
         if !request.explicit && items.len() == 1 && items[0].label.eq_ignore_ascii_case(&prefix) {
             return None;
@@ -531,4 +627,134 @@ fn schemas(namespaces: &[NamespaceNode], priority: u8) -> Vec<Item> {
         }
     }
     out
+}
+
+// ---- checks for query tabs -----------------------------------------------------------
+
+/// Checks the editor's text.
+#[derive(Clone)]
+pub struct Linter {
+    /// Whether checks are on, read on every draw so a settings change shows at once.
+    pub enabled: Rc<dyn Fn(&App) -> bool>,
+    /// The findings for the text, given its statements' ranges as the editor keeps them.
+    pub check: Rc<dyn Fn(&str, &[Range<usize>], &WeakEntity<Editor>, &mut App) -> Vec<Diagnostic>>,
+}
+
+/// Most tables one check starts loading columns for.
+const LINT_LOADS: usize = 8;
+
+/// What the open connection's tree and the column cache say about names.
+struct TreeCatalog<'a> {
+    namespaces: &'a [NamespaceNode],
+    described: &'a dyn Fn(&ObjectRef) -> Option<Rc<Described>>,
+    /// Tables whose columns were asked for and are not loaded yet.
+    missing: RefCell<Vec<ObjectRef>>,
+}
+
+impl TreeCatalog<'_> {
+    /// The namespaces that hold tables: schemas where the database has them, else its
+    /// databases.
+    fn holders(&self) -> impl Iterator<Item = &NamespaceNode> {
+        let schemas = self
+            .namespaces
+            .iter()
+            .any(|n| n.namespace.kind == NamespaceKind::Schema);
+        self.namespaces
+            .iter()
+            .filter(move |n| !schemas || n.namespace.kind != NamespaceKind::Database)
+    }
+
+    fn find(&self, schema: Option<&str>, name: &str) -> Option<&ObjectRef> {
+        self.holders()
+            .filter(|n| {
+                schema.is_none_or(|s| {
+                    n.namespace
+                        .path
+                        .last()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(s))
+                })
+            })
+            .flat_map(|n| n.objects.iter().flatten())
+            .map(|o| &o.object)
+            .find(|o| o.kind.has_rows() && o.name.eq_ignore_ascii_case(name))
+    }
+}
+
+impl lint::Catalog for TreeCatalog<'_> {
+    fn has_table(&self, schema: Option<&str>, name: &str) -> Option<bool> {
+        if self.find(schema, name).is_some() {
+            return Some(true);
+        }
+        let mut places = self.holders().filter(|n| {
+            schema.is_none_or(|s| {
+                n.namespace
+                    .path
+                    .last()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(s))
+            })
+        });
+        // Sure only when there is somewhere it could be and all of it is loaded.
+        let mut any = false;
+        for n in places.by_ref() {
+            if n.objects.is_none() || n.loading || n.error.is_some() {
+                return None;
+            }
+            any = true;
+        }
+        any.then_some(false)
+    }
+
+    fn columns(&self, schema: Option<&str>, name: &str) -> Option<Vec<String>> {
+        let object = self.find(schema, name)?;
+        let Some(d) = (self.described)(object) else {
+            let mut missing = self.missing.borrow_mut();
+            if !missing.contains(object) {
+                missing.push(object.clone());
+            }
+            return None;
+        };
+        Some(d.columns.iter().map(|(n, _)| n.clone()).collect())
+    }
+}
+
+/// A linter that checks SQL against the connection `connection` names, as the query
+/// tab keeps it. It reads only what is already loaded.
+pub fn query_linter(state: Entity<AppState>, connection: Rc<RefCell<Option<String>>>) -> Linter {
+    let enabled_state = state.clone();
+    let check = Rc::new(
+        move |text: &str,
+              statements: &[Range<usize>],
+              editor: &WeakEntity<Editor>,
+              cx: &mut App| {
+            let s = state.read(cx);
+            let connection = connection.borrow().clone();
+            let session = connection.as_deref().and_then(|id| s.session(id));
+            let language = session.map_or_else(Language::default, |s| Language::for_kind(s.kind));
+            let Some(dialect) = language.dialect() else {
+                return Vec::new();
+            };
+            let (Some(id), Some(session)) = (connection.as_deref(), session) else {
+                return lint::lint_sql(text, dialect, statements, &lint::NoCatalog);
+            };
+            let conn = session.conn.clone();
+            let described = |o: &ObjectRef| cached(id, &conn, o, cx);
+            let catalog = TreeCatalog {
+                namespaces: &session.namespaces,
+                described: &described,
+                missing: RefCell::new(Vec::new()),
+            };
+            let found = lint::lint_sql(text, dialect, statements, &catalog);
+            let missing = catalog.missing.into_inner();
+            let id = id.to_owned();
+            // The columns the check wanted load now; the editor checks again when they arrive.
+            for object in missing.into_iter().take(LINT_LOADS) {
+                columns_of(&id, &conn, &object, editor, cx);
+            }
+            found
+        },
+    );
+    Linter {
+        enabled: Rc::new(move |cx| enabled_state.read(cx).settings.editor.lint),
+        check,
+    }
 }
