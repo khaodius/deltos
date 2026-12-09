@@ -45,6 +45,7 @@ use crate::sql::{self, BrowseSql, Dialect, order_keys};
 use crate::util;
 
 mod convert;
+mod federation;
 mod files;
 #[cfg(test)]
 mod tests;
@@ -123,6 +124,24 @@ struct Shared {
     next_cursor: AtomicU64,
     /// Interrupt handles of the query thread and of every side thread still running.
     interrupts: Mutex<Vec<(u64, Arc<db::InterruptHandle>)>>,
+    /// Cancel handles of the statements `deltos()` runs on other connections.
+    remote: Mutex<Vec<(u64, Arc<dyn CancelHandle>)>>,
+}
+
+thread_local! {
+    /// The connection whose statements this thread runs, on the query and side threads.
+    /// The catalog thread has none, so `deltos()` does not run there.
+    static STATEMENTS: std::cell::RefCell<Option<Arc<Shared>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The connection whose statement is running on this thread, if it is a statement thread.
+fn current_statement() -> Option<Arc<Shared>> {
+    STATEMENTS.with(|s| s.borrow().clone())
+}
+
+fn serve_statements(shared: &Arc<Shared>) {
+    STATEMENTS.with(|s| *s.borrow_mut() = Some(shared.clone()));
 }
 
 impl Shared {
@@ -140,10 +159,44 @@ impl Shared {
         }
     }
 
+    fn register_remote(&self, handle: Arc<dyn CancelHandle>) -> u64 {
+        let id = self.next_cursor.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut list) = self.remote.lock() {
+            list.push((id, handle));
+        }
+        id
+    }
+
+    fn unregister_remote(&self, id: u64) {
+        if let Ok(mut list) = self.remote.lock() {
+            list.retain(|(i, _)| *i != id);
+        }
+    }
+
     fn interrupt_all(&self) {
         if let Ok(list) = self.interrupts.lock() {
             for (_, handle) in list.iter() {
                 handle.interrupt();
+            }
+        }
+        let remote: Vec<Arc<dyn CancelHandle>> = self
+            .remote
+            .lock()
+            .map(|list| list.iter().map(|(_, h)| h.clone()).collect())
+            .unwrap_or_default();
+        if remote.is_empty() {
+            return;
+        }
+        if let Ok(handle) = crate::runtime::handle() {
+            for cancel in remote {
+                handle.spawn(async move {
+                    if let Err(e) = cancel.cancel().await {
+                        tracing::debug!(
+                            "could not cancel a {FUNCTION}() read: {e}",
+                            FUNCTION = federation::FUNCTION
+                        );
+                    }
+                });
             }
         }
     }
@@ -193,6 +246,7 @@ impl DuckdbConnection {
         let shared = Arc::new(Shared {
             next_cursor: AtomicU64::new(1),
             interrupts: Mutex::new(Vec::new()),
+            remote: Mutex::new(Vec::new()),
         });
         let (meta, meta_jobs) = mpsc::channel::<Option<Job>>();
         let meta_conn = parts.meta;
@@ -215,6 +269,7 @@ impl DuckdbConnection {
             .spawn(move || {
                 let handle = query_conn.interrupt_handle();
                 let id = thread_shared.register(handle);
+                serve_statements(&thread_shared);
                 let mut ctx = Ctx {
                     conn: query_conn,
                     st: State {
@@ -316,6 +371,13 @@ fn open_blocking(path: &str, read_only: bool, create: bool) -> Result<Parts> {
             return Err(Error::Connect(message));
         }
     }
+    // Every connection to this database shares the function, its clones included.
+    federation::register(&conn).map_err(|e| {
+        Error::Connect(format!(
+            "could not add the {}() function: {e}",
+            federation::FUNCTION
+        ))
+    })?;
     // Sorts and joins larger than memory spill to the system's temp folder, not to the
     // folder Deltos was started from.
     let spill = std::env::temp_dir().join("deltos-duckdb");
@@ -594,6 +656,7 @@ fn run_on_side(conn: &db::Connection, st: &State, request: OpenRequest) {
         .name("deltos-duckdb-cursor".to_string())
         .spawn(move || {
             let id = shared.register(conn.interrupt_handle());
+            serve_statements(&shared);
             let mut side = Ctx {
                 conn,
                 st: State {

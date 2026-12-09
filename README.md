@@ -31,6 +31,24 @@ DuckDB also opens data files on their own: a CSV, TSV, Parquet or JSON file, a g
 `logs/*.parquet`, or a folder of them, each shown as a view and read in place, never loaded
 whole. Leave the path empty for a scratch in-memory database.
 
+A DuckDB query can read your other saved connections with `deltos('connection', 'statement')`,
+which runs the statement there, in that database's own language, and streams the rows back.
+They join with DuckDB tables, data files and each other:
+
+```sql
+SELECT c.name, sum(o.total) AS spent
+FROM deltos('Shop (prod)', 'SELECT id, name FROM customers') c
+JOIN 'orders/*.parquet' o ON o.customer_id = c.id
+GROUP BY 1
+```
+
+The connection is named by its name or id. Each call reads through a session of its own,
+opened read-only, and only statements that read are sent; Stop cancels them too. `deltos()`
+runs in the statements you run, never in the table view, so a view that calls it connects
+nowhere until you query it. Integers, floats, booleans and bytes keep their type; other values
+arrive as text, ready for a cast such as `born::DATE`. To read another DuckDB file, `ATTACH`
+it instead.
+
 Cassandra, Redis, ClickHouse and SQL Server are next. Every driver implements the same
 contract in [`deltos-data`](crates/deltos-data), so the table view, editor and shortcuts work
 the same everywhere.

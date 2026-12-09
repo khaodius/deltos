@@ -225,6 +225,7 @@ impl AppState {
     pub fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         f(&mut self.settings);
         self.settings.sanitize();
+        crate::federation::connections_changed(&self.settings.connections);
         self.rebuild_theme(cx);
         cx.emit(StateEvent::Settings);
         cx.notify();
@@ -354,6 +355,8 @@ impl AppState {
             if let Some(Err(e)) = job.await {
                 tracing::warn!("could not keep the password in the keychain: {e}");
             }
+            // DuckDB's `deltos()` opens new sessions with the password as it is now.
+            deltos_drivers::federation::forget_all();
         })
         .detach();
     }
@@ -578,6 +581,8 @@ impl AppState {
             if let Some(Err(e)) = job.await {
                 tracing::warn!("could not keep the password in the keychain: {e}");
             }
+            // DuckDB's `deltos()` opens new sessions with the password as it is now.
+            deltos_drivers::federation::forget_all();
         })
         .detach();
     }
@@ -1162,6 +1167,10 @@ pub fn init(
 ) -> Entity<AppState> {
     let themes = paths.as_ref().map(Paths::scan_themes).unwrap_or_default();
     serve_host_keys(cx);
+    // DuckDB's `deltos()` reaches the saved connections, but not the demo's.
+    if !demo {
+        crate::federation::install(cx.global::<Net>().handle(), &settings.connections);
+    }
     let state = cx.new(|cx| {
         let mut state = AppState {
             settings,

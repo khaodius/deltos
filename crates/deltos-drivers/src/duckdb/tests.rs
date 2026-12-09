@@ -556,3 +556,200 @@ fn reads_urls() {
     );
     assert_eq!(kind_for_type("STRUCT(a INTEGER)"), ValueKind::Json);
 }
+
+/// Names for `deltos()` in the tests: "shop" is a SQLite file, "local" a DuckDB one.
+struct TestResolver {
+    shop: String,
+    local: String,
+}
+
+impl crate::federation::Resolve for TestResolver {
+    fn find(&self, name: &str) -> std::result::Result<crate::federation::Found, String> {
+        let kind = match name {
+            "shop" => DriverKind::Sqlite,
+            "local" => DriverKind::Duckdb,
+            other => return Err(format!("there is no saved connection named {other}")),
+        };
+        Ok(crate::federation::Found {
+            key: name.to_string(),
+            kind,
+        })
+    }
+
+    fn open(
+        &self,
+        key: &str,
+    ) -> futures::future::BoxFuture<'static, std::result::Result<crate::federation::Remote, String>>
+    {
+        let (kind, path) = match key {
+            "shop" => (DriverKind::Sqlite, self.shop.clone()),
+            _ => (DriverKind::Duckdb, self.local.clone()),
+        };
+        Box::pin(async move {
+            let driver = crate::driver(kind).ok_or("no driver")?;
+            let conn = driver
+                .connect(&config(&path))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(crate::federation::Remote {
+                conn,
+                keep_alive: None,
+            })
+        })
+    }
+}
+
+#[test]
+fn reads_other_connections_with_deltos() {
+    let temp = Temp::new("federation");
+    let shop = temp.file("shop.sqlite");
+    let local = temp.file("local.duckdb");
+    {
+        let sqlite = block(
+            crate::driver(DriverKind::Sqlite)
+                .expect("sqlite")
+                .connect(&config(&shop)),
+        )
+        .expect("sqlite");
+        block(async {
+            let sql = "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, score REAL, active BOOLEAN, photo BLOB, born TEXT); \
+                 INSERT INTO customers VALUES (1, 'Ada', 9.5, 1, x'0102', '1815-12-10'), (2, 'Grace', NULL, 0, NULL, NULL); \
+                 CREATE TABLE numbers AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) SELECT i FROM n";
+            let mut stream = sqlite
+                .execute(sql, &ExecuteOptions::default())
+                .await
+                .expect("seed");
+            while stream.batches.next().await.is_some() {}
+            sqlite.close().await;
+        });
+    }
+    drop(open(&local));
+    crate::federation::set_resolver(Arc::new(TestResolver { shop, local }));
+
+    let conn = open(":memory:");
+    run(
+        &conn,
+        "CREATE TABLE orders (customer BIGINT, total DOUBLE); INSERT INTO orders VALUES (1, 10), (1, 5), (2, 7)",
+    );
+    let (columns, rows, _) = run(
+        &conn,
+        "SELECT c.name, sum(o.total) AS spent \
+         FROM deltos('shop', 'SELECT id, name FROM customers') c \
+         JOIN orders o ON o.customer = c.id GROUP BY 1 ORDER BY 1",
+    );
+    assert_eq!(columns.len(), 2);
+    let rows: Vec<Vec<Value>> = rows.into_iter().map(Vec::from).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Text("Ada".into()), Value::Float(15.0)],
+            vec![Value::Text("Grace".into()), Value::Float(7.0)],
+        ]
+    );
+
+    // Kinds come through; everything else is text, ready for a cast.
+    let (columns, rows, _) = run(
+        &conn,
+        "SELECT id, score, active, photo, born::DATE AS born FROM deltos('shop', 'SELECT * FROM customers ORDER BY id')",
+    );
+    let types: Vec<&str> = columns.iter().map(|c| c.type_name.as_str()).collect();
+    assert_eq!(types, ["BIGINT", "DOUBLE", "BOOLEAN", "BLOB", "DATE"]);
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], Value::Float(9.5));
+    assert_eq!(rows[0][3], Value::Bytes(vec![1, 2].into()));
+    assert_eq!(rows[0][4], Value::Text("1815-12-10".into()));
+    assert_eq!(rows[1][1], Value::Null);
+
+    // Results longer than one batch stream through.
+    let (_, rows, _) = run(
+        &conn,
+        "SELECT count(*), sum(i)::BIGINT FROM deltos('shop', 'SELECT i FROM numbers')",
+    );
+    assert_eq!(&*rows[0], [Value::Int(10000), Value::Int(50005000)]);
+
+    let fails = |sql: &str| {
+        block(async {
+            match conn.execute(sql, &ExecuteOptions::default()).await {
+                Err(e) => e.to_string(),
+                Ok(mut stream) => {
+                    let mut error = String::new();
+                    while let Some(batch) = stream.batches.next().await {
+                        if let Err(e) = batch {
+                            error = e.to_string();
+                        }
+                    }
+                    error
+                }
+            }
+        })
+    };
+    let error = fails("SELECT * FROM deltos('shop', 'DELETE FROM customers')");
+    assert!(error.contains("only reads"), "{error}");
+    let error = fails("SELECT * FROM deltos('nowhere', 'SELECT 1')");
+    assert!(
+        error.contains("no saved connection named nowhere"),
+        "{error}"
+    );
+    let error = fails("SELECT * FROM deltos('local', 'SELECT 1')");
+    assert!(error.contains("ATTACH"), "{error}");
+    let error = fails("SELECT * FROM deltos('shop')");
+    assert!(!error.is_empty());
+    let error = fails("SELECT * FROM deltos(NULL, 'SELECT 1')");
+    assert!(error.contains("takes a connection name"), "{error}");
+    let error = fails("SELECT * FROM deltos('shop', NULL)");
+    assert!(error.contains("takes a connection name"), "{error}");
+    // A value that does not fit its column stops the read instead of becoming NULL.
+    let error = fails(
+        "SELECT * FROM deltos('shop', 'SELECT id AS n FROM customers UNION ALL SELECT ''abc''')",
+    );
+    assert!(error.contains("column n"), "{error}");
+
+    // The same connection twice in one statement, each read with a session of its own.
+    let (_, rows, _) = run(
+        &conn,
+        "SELECT count(*) FROM deltos('shop', 'SELECT i FROM numbers') a \
+         JOIN deltos('shop', 'SELECT i FROM numbers') b USING (i)",
+    );
+    assert_eq!(&*rows[0], [Value::Int(10000)]);
+    // Stopping early, then reading again.
+    let (_, rows, _) = run(
+        &conn,
+        "SELECT i FROM deltos('shop', 'SELECT i FROM numbers') LIMIT 3",
+    );
+    assert_eq!(rows.len(), 3);
+    let (_, rows, _) = run(
+        &conn,
+        "SELECT count(*) FROM deltos('shop', 'SELECT i FROM numbers')",
+    );
+    assert_eq!(&*rows[0], [Value::Int(10000)]);
+    // A recursive query scans the call once per step.
+    let (_, rows, _) = run(
+        &conn,
+        "WITH RECURSIVE r(step, n) AS (\
+           SELECT 0, (SELECT count(*) FROM deltos('shop', 'SELECT id FROM customers')) \
+           UNION ALL \
+           SELECT step + 1, (SELECT count(*) FROM deltos('shop', 'SELECT id FROM customers')) FROM r WHERE step < 2) \
+         SELECT sum(n)::BIGINT FROM r",
+    );
+    assert_eq!(&*rows[0], [Value::Int(6)]);
+    // The table view does not reach other connections.
+    run(
+        &conn,
+        "CREATE VIEW remote AS SELECT * FROM deltos('shop', 'SELECT id FROM customers')",
+    );
+    let error = block(conn.browse(
+        &object("remote", ObjectKind::View),
+        &BrowseRequest::default(),
+    ))
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default();
+    assert!(error.contains("query editor"), "{error}");
+    // The refused delete did not run.
+    let (_, rows, _) = run(
+        &conn,
+        "SELECT count(*) FROM deltos('shop', 'SELECT id FROM customers')",
+    );
+    assert_eq!(&*rows[0], [Value::Int(2)]);
+    crate::federation::forget_all();
+}

@@ -4,6 +4,7 @@
 
 mod cli;
 mod demo;
+mod federation;
 mod history_file;
 mod import;
 mod lang;
