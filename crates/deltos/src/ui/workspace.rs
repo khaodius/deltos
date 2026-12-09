@@ -807,11 +807,11 @@ impl Workspace {
                     p.installed
                         .iter()
                         .find(|i| i.manifest.kind == deltos_plugins::manifest::PluginKind::Panel)
-                        .map(|i| i.manifest.clone())
+                        .cloned()
                 });
                 match first {
-                    Some(m) => {
-                        let grants = m.permissions.grants();
+                    Some(p) => {
+                        let (m, grants) = (p.manifest.clone(), crate::plugins::asks(&p));
                         self.state.update(cx, |s, cx| {
                             s.update_settings(cx, |s| s.plugins.set(&m.id, true, grants))
                         });

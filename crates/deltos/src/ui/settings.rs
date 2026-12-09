@@ -1878,16 +1878,18 @@ impl SettingsPanel {
         }
         for (ix, p) in plugins.installed.iter().enumerate() {
             let m = p.manifest.clone();
-            let on = crate::plugins::is_on(&enabled, &m);
+            let on = crate::plugins::is_on(&enabled, p);
             let kind = match m.kind {
                 PluginKind::Panel => "Panel",
                 PluginKind::Driver => "Driver",
             };
-            let mut reach = m.permissions.describe();
+            let mut reach = m.describe();
             if reach.is_empty() {
                 reach.push("Nothing outside its sandbox".into());
             }
-            let (id, grants) = (m.id.clone(), m.permissions.grants());
+            let pending = (m.kind == PluginKind::Driver)
+                .then_some("Driver plugins can be turned on, but their connections are not offered yet in this version.");
+            let (id, grants) = (m.id.clone(), crate::plugins::asks(p));
             let w = cx.entity().downgrade();
             g = g.child(
                 div()
@@ -1930,6 +1932,9 @@ impl SettingsPanel {
                                         .child(m.description.clone()),
                                 )
                             })
+                            .children(pending.map(|n| {
+                                div().text_size(t.small_size).text_color(t.warning).child(n)
+                            }))
                             .children(reach.into_iter().map(|r| {
                                 div()
                                     .flex()

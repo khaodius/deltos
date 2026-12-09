@@ -12,6 +12,10 @@ pub const MAX_NODES: usize = 5_000;
 pub const MAX_TABLE_ROWS: usize = 1_000;
 /// Longest text in a node, in characters.
 pub const MAX_TEXT: usize = 10_000;
+/// Longest id of a button or field, in bytes.
+pub const MAX_ID: usize = 256;
+/// Most table cells one view may hold, across all its tables.
+pub const MAX_CELLS: usize = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,16 +70,27 @@ pub enum View {
     Divider,
 }
 
+/// Cuts `s` to at most `max` bytes, at a character boundary.
+fn cut_bytes(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.truncate(at);
+    }
+}
+
 impl View {
     /// Parses a plugin's answer, cut to the limits above.
     pub fn parse(v: serde_json::Value) -> Result<View, String> {
         let mut view: View = serde_json::from_value(v).map_err(|e| format!("not a view: {e}"))?;
-        let mut budget = MAX_NODES;
-        view.bound(&mut budget, 0);
+        let (mut nodes, mut cells) = (MAX_NODES, MAX_CELLS);
+        view.bound(&mut nodes, &mut cells, 0);
         Ok(view)
     }
 
-    fn bound(&mut self, budget: &mut usize, depth: usize) {
+    fn bound(&mut self, budget: &mut usize, cells: &mut usize, depth: usize) {
         *budget = budget.saturating_sub(1);
         let cut = |s: &mut String| {
             if let Some((i, _)) = s.char_indices().nth(MAX_TEXT) {
@@ -89,25 +104,36 @@ impl View {
                 }
                 children.truncate(*budget);
                 for c in children.iter_mut() {
-                    c.bound(budget, depth + 1);
+                    c.bound(budget, cells, depth + 1);
                 }
             }
             View::Heading { text } | View::Text { text, .. } => cut(text),
-            View::Button { label, .. } => cut(label),
+            View::Button { id, label, .. } => {
+                cut_bytes(id, MAX_ID);
+                cut(label);
+            }
             View::Input {
-                value, placeholder, ..
+                id,
+                value,
+                placeholder,
             } => {
+                cut_bytes(id, MAX_ID);
                 cut(value);
                 cut(placeholder);
             }
             View::Table { columns, rows } => {
                 columns.truncate(200);
-                rows.truncate(MAX_TABLE_ROWS);
+                columns.iter_mut().for_each(&cut);
+                // Every cell counts against the view's budget, so many tables cannot
+                // add up to more than one would.
+                let width = columns.len().max(1);
+                let allowed = (*cells / width).min(MAX_TABLE_ROWS);
+                rows.truncate(allowed);
                 for r in rows.iter_mut() {
                     r.truncate(columns.len());
                     r.iter_mut().for_each(&cut);
                 }
-                columns.iter_mut().for_each(cut);
+                *cells = cells.saturating_sub(rows.len() * width);
             }
             View::Divider => {}
         }
@@ -160,6 +186,27 @@ mod tests {
             panic!()
         };
         assert!(children.len() < MAX_NODES);
+        let row = vec![json!("x"); 100];
+        let table =
+            json!({"type": "table", "columns": vec![json!("c"); 100], "rows": vec![row; 1000]});
+        let many = View::parse(json!({"type": "column", "children": vec![table; 20]})).unwrap();
+        let View::Column { children } = many else {
+            panic!("not a column")
+        };
+        let total: usize = children
+            .iter()
+            .map(|c| match c {
+                View::Table { rows, columns } => rows.len() * columns.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(total <= MAX_CELLS);
+        let long =
+            View::parse(json!({"type": "button", "id": "é".repeat(500), "label": "x"})).unwrap();
+        let View::Button { id, .. } = long else {
+            panic!("not a button")
+        };
+        assert!(id.len() <= MAX_ID);
         let long = "é".repeat(MAX_TEXT + 10);
         let View::Text { text, .. } = View::parse(json!({"type": "text", "text": long})).unwrap()
         else {

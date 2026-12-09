@@ -1,7 +1,9 @@
 # Plugins
 
 A plugin is a WebAssembly module and a `plugin.toml` in a folder of its own. It adds a
-panel, or a database driver. Plugins run in a sandbox inside the app: they get a fixed
+panel, or a database driver. Driver plugins can be installed and turned on, but this
+version does not offer their connections yet; the interface below is fixed so they can be
+written now. Plugins run in a sandbox inside the app: they get a fixed
 amount of memory and work per call, they cannot read files, and they reach the network
 or your data only through what their manifest asks for and you allow.
 
@@ -14,8 +16,9 @@ Put each plugin in its own folder under `plugins`, next to `settings.toml`:
 
 Settings > Plugins shows the folder, every plugin found in it, what each one asks for,
 and why any folder was not loaded. A plugin is off until you turn it on there. Turning it
-on allows what it asks for at that moment; a later version that asks for more stays off
-until you turn it on again. The app reads the folder at start, so restart after you add,
+on allows what it asks for at that moment, for that version in that folder: a new version,
+or another copy with the same id, stays off until you turn it on again. Linked folders,
+and modules or manifests that are links, are not loaded. The app reads the folder at start, so restart after you add,
 change or remove a plugin.
 
 Panel plugins then open from the command palette under their name. They dock, stack and
@@ -68,22 +71,32 @@ The module may import from `deltos`:
 
 Answers to `host_call` are `{"ok": value}` or `{"error": "message"}` too.
 
-Each call gets a budget of about four billion instructions; a plugin that runs past it
-fails that call instead of stopping the app. Memory is capped at 256 MiB, and a request
-or response at 64 MiB. Each plugin instance runs on a thread of its own.
+Each call gets a budget of about a billion instructions, a few seconds of work, and
+must finish within two minutes counting the time host calls wait. Host calls and log
+lines cost from the same budget, by size. A plugin that runs past either fails that call
+instead of stopping the app. Memory is capped at 256 MiB, a request at 64 MiB, and a
+response at 4 MiB for panels and 64 MiB for drivers. At most 100 log lines are kept per
+call. Each plugin instance runs on a thread of its own, and stops when its panel closes or
+it is turned off.
 
 ### Host calls
 
 | `op` | Arguments | Answer | Needs |
 | --- | --- | --- | --- |
-| `query` | `sql`, `limit` (default 1000, at most 10000) | `{"columns": [{"name", "type"}], "rows": [[...]]}` | `query`; panels only |
-| `tcp_connect` | `host`, `port`, `timeout_ms` | a socket number | a matching `network` rule |
-| `tcp_write` | `socket`, `data` (base64) | `null` | |
-| `tcp_read` | `socket`, `max` (at most 1 MiB), `timeout_ms` | base64, empty at the end of the stream | |
+| `query` | `sql`, `limit` (default 1000, at most 10000) | `{"columns": [{"name", "type"}], "rows": [[...]], "truncated": bool}` | `query`; panels only |
+| `tcp_connect` | `host`, `port`, `timeout_ms` | `{"socket": n}` | a matching `network` rule |
+| `tcp_write` | `socket`, `data` (base64) | `{"written": n}` | |
+| `tcp_read` | `socket`, `max` (at most 1 MiB), `timeout_ms` | `{"data": base64, "eof": bool}`, with `"timeout": true` when nothing came | |
 | `tcp_close` | `socket` | `null` | |
 
 `query` runs on the connection active in the window and refuses any statement that could
-write. A plugin holds at most 16 sockets; waits are capped at 60 seconds.
+write. On PostgreSQL, MySQL and SQLite it also runs on a separate connection opened
+read-only, so the server refuses writes as well. It stops after 30 seconds, and after
+about 16 MiB of cells, with `truncated` set.
+
+A plugin holds at most 16 sockets; waits are capped at 60 seconds. A rule that names a
+host does not reach addresses on this computer or a private network, whatever the name
+resolves to; a rule with an address, `localhost` or `*` goes where it says.
 
 ### Panels
 
@@ -118,7 +131,7 @@ Each connection gets its own instance. The app sends:
 | `namespaces` | | `[{"path": [...], "kind": "database" \| "schema" \| "keyspace"}]` |
 | `objects` | `namespace` | `[{"name", "kind": "table" \| "view" \| "collection", "rows"}]` |
 | `describe` | `object` | `{"columns": [{"name", "type", "nullable", "primary_key"}]}` |
-| `browse` | `object`, `offset`, `limit`, `sort`, `filters` | a result |
+| `browse` | `object`, `offset`, `limit`, `sort` | a result |
 | `count` | `object` | a number |
 | `execute` | `statement`, `batch_size`, `namespace` | a result, with `cursor` while rows remain |
 | `fetch` | `cursor` | `{"rows": [...], "cursor": ...}` |
@@ -126,7 +139,8 @@ Each connection gets its own instance. The app sends:
 
 A result is `{"columns": [{"name", "type"}], "rows": [[...]], "affected": n, "more": bool}`.
 Values are JSON; `{"$base64": "..."}` is bytes, and other arrays and objects show as
-JSON. An answer carries at most 10,000 rows. `config` holds the saved connection's host,
+JSON. An answer carries at most 10,000 rows. Filtering a plugin's tables is not part of
+version 1, so filtered views of them say so. `config` holds the saved connection's host,
 port, user, password, database and options; the password is only sent to the plugin the
 connection belongs to.
 

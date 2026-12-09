@@ -14,7 +14,6 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription,
     Window, div, prelude::*, px,
 };
-use parking_lot::Mutex;
 use serde_json::{Value as Json, json};
 
 use crate::net::Net;
@@ -23,6 +22,9 @@ use crate::state::{AppState, StateEvent};
 use crate::theme::{Theme, theme};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::{ButtonStyle, button, empty_state, field};
+
+/// The largest answer a panel plugin may give: far more than any view it can draw.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
 pub struct PluginPanel {
     state: Entity<AppState>,
@@ -38,6 +40,8 @@ pub struct PluginPanel {
     inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     /// Bumped when the plugin stops, so answers from a stopped run are dropped.
     run: u64,
+    /// Whether a run was started while the plugin was on, whether or not it came up.
+    active: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -53,13 +57,14 @@ impl PluginPanel {
             title: id.clone().into(),
             id,
             worker: None,
-            target: Arc::new(Mutex::new(None)),
+            target: QueryTarget::default(),
             seen: None,
             view: None,
             error: None,
             status: None,
             inputs: HashMap::new(),
             run: 0,
+            active: false,
             _subs: subs,
         };
         this.start(cx);
@@ -80,16 +85,20 @@ impl PluginPanel {
             self.error = Some(format!("{} is not a panel.", installed.manifest.name).into());
             return;
         }
-        if !plugins::is_on(&self.state.read(cx).settings.plugins, &installed.manifest) {
+        if !plugins::is_on(&self.state.read(cx).settings.plugins, &installed) {
             self.error = Some(
                 format!(
-                    "{} is off, or asks for more than it was allowed. Turn it on in Settings, Plugins.",
+                    "{} is off, or changed since it was turned on. Turn it on in Settings, Plugins.",
                     self.title
                 )
                 .into(),
             );
             return;
         }
+        self.active = true;
+        // Each run gets its own target, so one that was stopped can never reach a
+        // connection again, whatever it still holds.
+        self.target = QueryTarget::default();
         self.update_target(cx);
         let host = PluginHost::new(
             installed.manifest.permissions.clone(),
@@ -100,15 +109,19 @@ impl PluginPanel {
         );
         let manifest: Arc<Manifest> = installed.manifest.clone();
         self.status = Some("Starting…");
-        // Compiling the module takes a moment: off the UI thread.
+        // Reading and compiling the module takes a moment: off the UI thread.
         let job = cx.background_executor().spawn(async move {
-            Worker::start(installed.wasm.clone(), &manifest.id, Box::new(host))
+            let wasm = installed.module()?;
+            Worker::start(wasm, &manifest.id, Box::new(host), MAX_ANSWER).await
         });
         let run = self.run;
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
                 if this.run != run {
+                    if let Ok(w) = result {
+                        w.stop();
+                    }
                     return;
                 }
                 this.status = None;
@@ -126,28 +139,35 @@ impl PluginPanel {
         .detach();
     }
 
-    /// Stops the plugin when it is turned off, and starts it when turned back on.
+    /// Stops the plugin when it is turned off, and starts it when turned back on. A run
+    /// that failed to start is not retried on every settings change, only after the
+    /// switch goes off and on.
     fn follow_switch(&mut self, cx: &mut Context<Self>) {
         let on = plugins::find(&self.id, cx)
-            .is_some_and(|p| plugins::is_on(&self.state.read(cx).settings.plugins, &p.manifest));
-        let running = self.worker.is_some() || self.status.is_some();
-        if on && !running {
+            .is_some_and(|p| plugins::is_on(&self.state.read(cx).settings.plugins, p));
+        if on && !self.active {
             self.error = None;
             self.view = None;
             self.start(cx);
             cx.notify();
-        } else if !on && running {
-            // Dropping the last handle ends the plugin's thread.
-            self.run += 1;
-            self.worker = None;
-            *self.target.lock() = None;
-            self.seen = None;
-            self.view = None;
-            self.inputs.clear();
-            self.status = None;
+        } else if !on && self.active {
+            self.stop();
             self.start(cx);
             cx.notify();
         }
+    }
+
+    fn stop(&mut self) {
+        self.run += 1;
+        self.active = false;
+        if let Some(w) = self.worker.take() {
+            w.stop();
+        }
+        self.target.lock().revoke();
+        self.seen = None;
+        self.view = None;
+        self.inputs.clear();
+        self.status = None;
     }
 
     /// Points queries at the active connection. Says whether it changed.
@@ -155,13 +175,18 @@ impl PluginPanel {
         let s = self.state.read(cx);
         let active = s.active_session();
         let id = active.map(|s| s.id.clone());
-        *self.target.lock() = active.map(|s| (s.conn.clone(), s.kind));
+        self.target
+            .lock()
+            .point(active.map(plugins::TargetSession::new));
         let changed = id != self.seen;
         self.seen = id;
         changed
     }
 
     fn follow_connection(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
         if self.update_target(cx) && self.worker.is_some() {
             self.send(json!({"method": "render"}), cx);
         }
@@ -194,12 +219,17 @@ impl PluginPanel {
         let run = self.run;
         cx.spawn(async move |this, cx| {
             let answer = worker.request(request).await;
+            // Checking and cutting a big answer stays off the UI thread too.
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { answer.map_err(|e| e.to_string()).and_then(View::parse) })
+                .await;
             this.update(cx, |this, cx| {
                 if this.run != run {
                     return;
                 }
                 this.status = None;
-                match answer.map_err(|e| e.to_string()).and_then(View::parse) {
+                match parsed {
                     Ok(view) => {
                         this.error = None;
                         this.sync_inputs(&view, cx);
@@ -369,6 +399,16 @@ fn collect_inputs(v: &View, out: &mut Vec<(String, String, String)>) {
             placeholder,
         } => out.push((id.clone(), value.clone(), placeholder.clone())),
         _ => {}
+    }
+}
+
+impl Drop for PluginPanel {
+    /// A closed panel stops its plugin at once rather than when its last call returns.
+    fn drop(&mut self) {
+        if let Some(w) = &self.worker {
+            w.stop();
+        }
+        self.target.lock().revoke();
     }
 }
 

@@ -34,12 +34,27 @@ pub enum Error {
     Io(String),
 }
 
-/// An installed plugin, read from its folder.
+/// An installed plugin: its folder and manifest. The module is read when the plugin
+/// starts, so plugins that are off cost nothing.
 #[derive(Debug, Clone)]
 pub struct Installed {
     pub dir: PathBuf,
     pub manifest: Arc<Manifest>,
-    pub wasm: Arc<[u8]>,
+}
+
+impl Installed {
+    /// Reads the plugin's module.
+    pub fn module(&self) -> Result<Arc<[u8]>, Error> {
+        read_bounded(&self.dir.join(&self.manifest.entry), runtime::MAX_MODULE).map(Arc::from)
+    }
+
+    /// The folder's own name, which tells two copies of a plugin apart.
+    pub fn folder(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// A folder that looked like a plugin but could not be read.
@@ -54,16 +69,30 @@ pub fn load(dir: &Path) -> Result<Installed, Error> {
     let manifest_path = dir.join("plugin.toml");
     let text = read_bounded(&manifest_path, manifest::MAX_MANIFEST)?;
     let manifest = Manifest::parse(&String::from_utf8_lossy(&text))?;
-    let wasm = read_bounded(&dir.join(&manifest.entry), runtime::MAX_MODULE)?;
+    let entry = dir.join(&manifest.entry);
+    if regular_file(&entry)?.len() > runtime::MAX_MODULE {
+        return Err(Error::Io(format!("{} is too large", entry.display())));
+    }
     Ok(Installed {
         dir: dir.to_owned(),
         manifest: Arc::new(manifest),
-        wasm: wasm.into(),
     })
+}
+
+/// The metadata of `path` when it is a regular file. Links, pipes and devices are
+/// refused before anything opens them: a pipe would block the open forever.
+fn regular_file(path: &Path) -> Result<std::fs::Metadata, Error> {
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| Error::Io(format!("could not read {}: {e}", path.display())))?;
+    if !m.file_type().is_file() {
+        return Err(Error::Io(format!("{} is not a plain file", path.display())));
+    }
+    Ok(m)
 }
 
 fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, Error> {
     use std::io::Read;
+    regular_file(path)?;
     let file = std::fs::File::open(path)
         .map_err(|e| Error::Io(format!("could not read {}: {e}", path.display())))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -87,10 +116,12 @@ pub fn discover(root: &Path) -> (Vec<Installed>, Vec<Broken>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return (found, broken);
     };
+    // Linked folders are skipped: a plugin is what sits in the folder itself.
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("plugin.toml").is_file())
+        .filter(|p| p.join("plugin.toml").exists())
         .take(256)
         .collect();
     dirs.sort();
@@ -147,7 +178,39 @@ mod tests {
         assert!(broken[0].error.to_string().contains("already has the id"));
         assert!(matches!(broken[1].error, Error::Io(_)));
         assert!(matches!(broken[2].error, Error::Manifest(_)));
+        assert_eq!(&*found[0].module().unwrap(), b"\0asm");
+        assert_eq!(found[0].folder(), "a");
         assert!(discover(&root.join("missing")).0.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_links_and_pipes() {
+        let root = std::env::temp_dir().join(format!("deltos-plugin-links-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let manifest = "id = \"x\"\nname = \"X\"\nversion = \"1\"\napi = 1\nkind = \"panel\"\n";
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(real.join("elsewhere.wasm"), b"\0asm").unwrap();
+        std::os::unix::fs::symlink(real.join("elsewhere.wasm"), real.join("plugin.wasm")).unwrap();
+        let fifo = root.join("fifo");
+        std::fs::create_dir_all(&fifo).unwrap();
+        std::fs::write(fifo.join("plugin.toml"), manifest.replace("\"x\"", "\"y\"")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo.join("plugin.wasm"))
+            .status()
+            .is_ok_and(|s| s.success());
+        let plugins = root.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::os::unix::fs::symlink(&real, plugins.join("linked")).unwrap();
+        // A linked folder is skipped; a linked or piped module is refused without blocking.
+        assert!(discover(&plugins).0.is_empty());
+        assert!(matches!(load(&real), Err(Error::Io(_))));
+        if made {
+            assert!(matches!(load(&fifo), Err(Error::Io(_))));
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }

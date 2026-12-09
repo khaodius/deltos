@@ -1,5 +1,7 @@
 //! `plugin.toml`: what a plugin is, what it adds, and what it may reach.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -31,16 +33,36 @@ pub struct Permissions {
 }
 
 impl Permissions {
-    /// Whether `host:port` is allowed.
-    pub fn allows(&self, host: &str, port: u16) -> bool {
-        self.network.iter().any(|rule| {
-            let Some((h, p)) = rule.rsplit_once(':') else {
-                return false;
-            };
+    /// The rules that allow `host:port`. IPv6 hosts match with or without brackets.
+    fn matching(&self, host: &str, port: u16) -> impl Iterator<Item = &str> {
+        let host = unbracket(host);
+        self.network.iter().filter_map(move |rule| {
+            let (h, p) = rule.rsplit_once(':')?;
+            let h = unbracket(h);
             let host_ok = h == "*" || h.eq_ignore_ascii_case(host);
             let port_ok = p == "*" || p.parse::<u16>().is_ok_and(|p| p == port);
-            host_ok && port_ok
+            (host_ok && port_ok).then_some(h)
         })
+    }
+
+    /// Whether `host:port` is allowed.
+    pub fn allows(&self, host: &str, port: u16) -> bool {
+        self.matching(host, port).next().is_some()
+    }
+
+    /// Whether `host:port` is allowed only by rules that name a host, so its name must
+    /// not resolve to this computer or the local network: a name the plugin's author
+    /// controls could otherwise point anywhere. A wildcard, an address or `localhost`
+    /// says where it goes and needs no such check.
+    pub fn needs_public_address(&self, host: &str, port: u16) -> bool {
+        let mut any = false;
+        for h in self.matching(host, port) {
+            any = true;
+            if h == "*" || h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok() {
+                return false;
+            }
+        }
+        any
     }
 
     /// Each permission as the settings record it when the plugin is turned on: the
@@ -58,8 +80,13 @@ impl Permissions {
         let mut out = Vec::new();
         for rule in &self.network {
             out.push(match rule.as_str() {
-                "*:*" => "Connect to any server".to_owned(),
-                r if r.starts_with("*:") => format!("Connect to any server on port {}", &r[2..]),
+                "*:*" => {
+                    "Connect to any server, including this computer and your network".to_owned()
+                }
+                r if r.starts_with("*:") => format!(
+                    "Connect to any server on port {}, including this computer and your network",
+                    &r[2..]
+                ),
                 r => format!("Connect to {r}"),
             });
         }
@@ -68,6 +95,12 @@ impl Permissions {
         }
         out
     }
+}
+
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// What a driver plugin's connections look like in the app.
@@ -114,6 +147,16 @@ fn default_entry() -> String {
 }
 
 impl Manifest {
+    /// Plain words for the settings screen: what the plugin may reach, and for a driver,
+    /// that it receives the connection's password.
+    pub fn describe(&self) -> Vec<String> {
+        let mut out = self.permissions.describe();
+        if self.kind == PluginKind::Driver {
+            out.push("Receive the user name and password of its connections".to_owned());
+        }
+        out
+    }
+
     pub fn parse(text: &str) -> Result<Self, Error> {
         let m: Manifest = toml::from_str(text).map_err(|e| Error::Manifest(e.to_string()))?;
         m.validate()?;
@@ -193,7 +236,7 @@ default_port = 7000
         assert!(!m.permissions.allows("db.example.com", 7001));
         assert_eq!(
             m.permissions.describe(),
-            vec!["Connect to any server on port 7000"]
+            vec!["Connect to any server on port 7000, including this computer and your network"]
         );
     }
 
@@ -225,5 +268,16 @@ default_port = 7000
         assert!(p.allows("anything", 5432));
         assert!(!p.allows("other", 1));
         assert!(!Permissions::default().allows("x", 1));
+        assert!(p.needs_public_address("db.local", 1));
+        assert!(!p.needs_public_address("db.local", 5432));
+        assert!(!p.needs_public_address("other", 1));
+        let v6 = Permissions {
+            network: vec!["[::1]:5432".into(), "localhost:1".into()],
+            query: false,
+        };
+        assert!(v6.allows("::1", 5432));
+        assert!(v6.allows("[::1]", 5432));
+        assert!(!v6.needs_public_address("::1", 5432));
+        assert!(!v6.needs_public_address("localhost", 1));
     }
 }

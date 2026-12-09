@@ -21,6 +21,9 @@
 //!
 //! Every response, both ways, is `{"ok": value}` or `{"error": "message"}`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Value as Json, json};
 use wasmi::{
     Caller, Config, Engine, Extern, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -31,9 +34,17 @@ use crate::Error;
 
 /// Linear memory a plugin may grow to.
 pub const MAX_MEMORY: usize = 256 * 1024 * 1024;
-/// Interpreter fuel for one call, roughly one unit per instruction. About a few seconds
-/// of work; a plugin that loops forever fails its call instead of hanging the app.
-pub const FUEL_PER_CALL: u64 = 4_000_000_000;
+/// Interpreter fuel for one call, roughly one unit per instruction: a few seconds of
+/// work. A plugin that loops forever fails its call instead of hanging the app.
+pub const FUEL_PER_CALL: u64 = 1_000_000_000;
+/// Longest one call may take, counting the time host calls wait. Checked at each host
+/// call, since fuel only counts the plugin's own instructions.
+pub const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Fuel a host call costs: a fixed part and one unit per byte either way, so a plugin
+/// cannot make the host do unbounded work for free.
+const HOST_CALL_FUEL: u64 = 100_000;
+/// Most log lines one call may write; the rest are dropped.
+const LOGS_PER_CALL: u32 = 100;
 /// The largest request or response that crosses the boundary.
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// Plugin modules larger than this are refused.
@@ -62,6 +73,33 @@ struct State {
     /// The host's answer waiting for `host_read`.
     pending: Vec<u8>,
     plugin: String,
+    /// When the call in progress must end.
+    deadline: std::time::Instant,
+    /// Set from outside to refuse every later host call.
+    stop: Arc<AtomicBool>,
+    logs: u32,
+}
+
+impl State {
+    /// Fails the host call when the plugin was stopped or its call ran out of time.
+    fn check(&self) -> Result<(), wasmi::Error> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(trap("the plugin was stopped"));
+        }
+        if std::time::Instant::now() > self.deadline {
+            return Err(trap("the plugin ran too long"));
+        }
+        Ok(())
+    }
+}
+
+/// Takes `cost` fuel from the call in progress, failing it when too little is left.
+fn charge(caller: &mut Caller<'_, State>, cost: u64) -> Result<(), wasmi::Error> {
+    let left = caller.get_fuel().unwrap_or(0);
+    if left < cost {
+        return Err(trap("the plugin ran too long"));
+    }
+    caller.set_fuel(left - cost)
 }
 
 /// One running instance of a plugin module.
@@ -71,6 +109,7 @@ pub struct Sandbox {
     alloc: TypedFunc<i32, i32>,
     call: TypedFunc<(i32, i32), i64>,
     free: Option<TypedFunc<(i32, i32), ()>>,
+    max_response: usize,
 }
 
 impl std::fmt::Debug for Sandbox {
@@ -108,6 +147,16 @@ fn read_bytes(caller: &Caller<'_, State>, ptr: i32, len: i32) -> Result<Vec<u8>,
 impl Sandbox {
     /// Compiles and starts `wasm`. `plugin` names it in logs.
     pub fn new(wasm: &[u8], plugin: &str, host: Box<dyn Host>) -> Result<Self, Error> {
+        Self::with_stop(wasm, plugin, host, Arc::default())
+    }
+
+    /// As [`Sandbox::new`], with a flag that, once set, fails every later host call.
+    pub fn with_stop(
+        wasm: &[u8],
+        plugin: &str,
+        host: Box<dyn Host>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, Error> {
         if wasm.len() as u64 > MAX_MODULE {
             return Err(Error::Module("the module is too large".into()));
         }
@@ -129,6 +178,9 @@ impl Sandbox {
                 limits,
                 pending: Vec::new(),
                 plugin: plugin.to_owned(),
+                deadline: std::time::Instant::now() + CALL_DEADLINE,
+                stop,
+                logs: 0,
             },
         );
         store.limiter(|s| &mut s.limits);
@@ -141,9 +193,19 @@ impl Sandbox {
             .func_wrap(
                 "deltos",
                 "log",
-                |caller: Caller<'_, State>, level: i32, ptr: i32, len: i32| {
-                    let text = read_bytes(&caller, ptr, len.min(16 * 1024))?;
-                    let text = String::from_utf8_lossy(&text);
+                |mut caller: Caller<'_, State>, level: i32, ptr: i32, len: i32| {
+                    caller.data().check()?;
+                    caller.data_mut().logs += 1;
+                    if caller.data().logs > LOGS_PER_CALL {
+                        return Ok(());
+                    }
+                    let text = read_bytes(&caller, ptr, len.clamp(0, 16 * 1024))?;
+                    charge(&mut caller, HOST_CALL_FUEL + text.len() as u64)?;
+                    // One line each, so a plugin cannot forge other entries.
+                    let text: String = String::from_utf8_lossy(&text)
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
                     let plugin = &caller.data().plugin;
                     match level {
                         3 => tracing::error!(plugin, "{text}"),
@@ -160,7 +222,9 @@ impl Sandbox {
                 "deltos",
                 "host_call",
                 |mut caller: Caller<'_, State>, ptr: i32, len: i32| -> Result<i32, wasmi::Error> {
+                    caller.data().check()?;
                     let bytes = read_bytes(&caller, ptr, len)?;
+                    charge(&mut caller, HOST_CALL_FUEL + bytes.len() as u64)?;
                     let answer = match serde_json::from_slice::<Json>(&bytes) {
                         Ok(mut request) => {
                             let op = request
@@ -182,6 +246,8 @@ impl Sandbox {
                     if encoded.len() > MAX_MESSAGE {
                         return Err(trap("answer too large"));
                     }
+                    charge(&mut caller, encoded.len() as u64)?;
+                    caller.data().check()?;
                     let n = encoded.len() as i32;
                     caller.data_mut().pending = encoded;
                     Ok(n)
@@ -222,7 +288,13 @@ impl Sandbox {
             alloc,
             call,
             free,
+            max_response: MAX_MESSAGE,
         })
+    }
+
+    /// Caps the responses this instance may give, below [`MAX_MESSAGE`].
+    pub fn set_max_response(&mut self, max: usize) {
+        self.max_response = max.min(MAX_MESSAGE);
     }
 
     /// Sends `request` and returns the plugin's answer: the `ok` value, or its error.
@@ -230,6 +302,10 @@ impl Sandbox {
         self.store
             .set_fuel(FUEL_PER_CALL)
             .map_err(|e| Error::Plugin(e.to_string()))?;
+        let state = self.store.data_mut();
+        state.deadline = std::time::Instant::now() + CALL_DEADLINE;
+        state.logs = 0;
+        state.pending = Vec::new();
         let bytes = serde_json::to_vec(request).map_err(|e| Error::Plugin(e.to_string()))?;
         if bytes.len() > MAX_MESSAGE {
             return Err(Error::Plugin("request too large".into()));
@@ -249,7 +325,7 @@ impl Sandbox {
         let packed = packed as u64;
         let (rptr, rlen) = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
         let rlen = rlen as usize;
-        if rlen > MAX_MESSAGE {
+        if rlen > self.max_response {
             return Err(Error::Plugin("response too large".into()));
         }
         let mut out = vec![0u8; rlen];

@@ -176,10 +176,10 @@ a [theme file](docs/THEMES.md).
 
 ## Plugins
 
-Add panels and database drivers as WebAssembly plugins. Each runs in a sandbox with a cap on
-memory and work, stays off until you turn it on in Settings > Plugins, and reaches only what
-its manifest asks for: read-only queries on the active connection, or TCP to the servers it
-names. See [docs/PLUGINS.md](docs/PLUGINS.md) and the example in `examples/plugins`.
+Add panels as WebAssembly plugins; database drivers have their interface fixed and arrive
+in a later version. Each plugin runs in a sandbox with a cap on memory and work, stays off
+until you turn it on in Settings > Plugins, and reaches only what its manifest asks for:
+read-only queries on the active connection, or TCP to the servers it names. See [docs/PLUGINS.md](docs/PLUGINS.md) and the example in `examples/plugins`.
 
 ## Install
 

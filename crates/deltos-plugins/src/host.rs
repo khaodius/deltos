@@ -65,6 +65,34 @@ impl PluginHost {
     }
 }
 
+/// Whether `ip` is on the internet rather than this computer or a private network.
+fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // 100.64.0.0/10, shared by carriers and some VPNs.
+                || (v4.octets()[0] == 100 && v4.octets()[1] & 0xC0 == 64))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || first & 0xFE00 == 0xFC00
+                || first & 0xFFC0 == 0xFE80)
+        }
+    }
+}
+
 fn wait(args: &Json) -> Duration {
     args.get("timeout_ms")
         .and_then(Json::as_u64)
@@ -96,8 +124,15 @@ impl Host for PluginHost {
                 let addrs = (host, port)
                     .to_socket_addrs()
                     .map_err(|e| format!("could not resolve {host}: {e}"))?;
+                let public_only = self.permissions.needs_public_address(host, port);
                 let mut last = format!("could not resolve {host}");
                 for addr in addrs {
+                    if public_only && !is_public(addr.ip()) {
+                        last = format!(
+                            "{host} points at a private address, which this plugin may not reach"
+                        );
+                        continue;
+                    }
                     match TcpStream::connect_timeout(&addr, timeout) {
                         Ok(s) => {
                             s.set_nodelay(true).ok();
@@ -227,6 +262,31 @@ mod tests {
         assert_eq!(r["eof"], json!(true));
         host.call("tcp_close", &json!({"socket": socket})).unwrap();
         assert!(host.call("tcp_read", &json!({"socket": socket})).is_err());
+    }
+
+    #[test]
+    fn named_hosts_stay_off_private_addresses() {
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(!is_public(ip("127.0.0.1")));
+        assert!(!is_public(ip("10.1.2.3")));
+        assert!(!is_public(ip("169.254.169.254")));
+        assert!(!is_public(ip("100.64.0.1")));
+        assert!(!is_public(ip("::1")));
+        assert!(!is_public(ip("fd00::1")));
+        assert!(!is_public(ip("::ffff:192.168.0.1")));
+        assert!(is_public(ip("93.184.216.34")));
+        assert!(is_public(ip("2606:2800::1")));
+        // A name that resolves here to this computer, allowed by name: refused.
+        if ("localhost.", 9)
+            .to_socket_addrs()
+            .is_ok_and(|mut a| a.next().is_some())
+        {
+            let mut host = granted("localhost.:*");
+            let err = host
+                .call("tcp_connect", &json!({"host": "localhost.", "port": 9}))
+                .unwrap_err();
+            assert!(err.contains("private address"), "{err}");
+        }
     }
 
     #[test]

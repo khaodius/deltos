@@ -9,7 +9,7 @@
 //! | `namespaces` | | `[{"path": [...], "kind": "database" \| "schema" \| "keyspace"}]` |
 //! | `objects` | `namespace` | `[{"name": "...", "kind": "table" \| "view" \| "collection", "rows": n}]` |
 //! | `describe` | `object` | `{"columns": [{"name", "type", "nullable", "primary_key"}]}` |
-//! | `browse` | `object`, `offset`, `limit`, `sort`, `filters` | a result |
+//! | `browse` | `object`, `offset`, `limit`, `sort` | a result |
 //! | `count` | `object` | a number |
 //! | `execute` | `statement`, `batch_size`, `namespace` | a result, with `cursor` while rows remain |
 //! | `fetch` | `cursor` | `{"rows": [...], "cursor": ...}` |
@@ -91,6 +91,16 @@ fn config_json(c: &ConnectionConfig) -> Json {
     })
 }
 
+/// Whether `request` narrows the rows, which version 1 of the interface cannot pass on:
+/// an unfiltered page would look like a filtered one.
+fn filtered(request: &BrowseRequest) -> bool {
+    !request.filters.is_empty()
+        || request
+            .raw_where
+            .as_ref()
+            .is_some_and(|w| !w.trim().is_empty())
+}
+
 impl Driver for PluginDriver {
     fn kind(&self) -> DriverKind {
         self.kind
@@ -101,8 +111,14 @@ impl Driver for PluginDriver {
         config: &'a ConnectionConfig,
     ) -> BoxFuture<'a, DbResult<Arc<dyn Connection>>> {
         Box::pin(async move {
-            let worker = Worker::start(self.wasm.clone(), &self.manifest.id, (self.host)())
-                .map_err(|e| DbError::Connect(e.to_string()))?;
+            let worker = Worker::start(
+                self.wasm.clone(),
+                &self.manifest.id,
+                (self.host)(),
+                crate::runtime::MAX_MESSAGE,
+            )
+            .await
+            .map_err(|e| DbError::Connect(e.to_string()))?;
             let info = worker
                 .request(json!({"method": "connect", "config": config_json(config)}))
                 .await
@@ -353,6 +369,9 @@ impl Connection for PluginConnection {
         request: &'a BrowseRequest,
     ) -> BoxFuture<'a, DbResult<BrowsePage>> {
         Box::pin(async move {
+            if filtered(request) {
+                return Err(DbError::Unsupported("filtering rows of a plugin database"));
+            }
             let sort: Vec<Json> = request
                 .sort
                 .iter()
@@ -384,10 +403,13 @@ impl Connection for PluginConnection {
     fn count<'a>(
         &'a self,
         object: &'a ObjectRef,
-        _request: &'a BrowseRequest,
+        request: &'a BrowseRequest,
         _exact: bool,
     ) -> BoxFuture<'a, DbResult<u64>> {
         Box::pin(async move {
+            if filtered(request) {
+                return Err(DbError::Unsupported("filtering rows of a plugin database"));
+            }
             let v = self
                 .ask(json!({"method": "count", "object": object_json(object)}))
                 .await?;

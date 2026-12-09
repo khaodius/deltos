@@ -322,7 +322,7 @@ fn plugin_panels(s: &Sources, out: &mut Vec<PaletteItem>) {
     for p in &plugins.installed {
         let m = &p.manifest;
         if m.kind != deltos_plugins::manifest::PluginKind::Panel
-            || !crate::plugins::is_on(enabled, m)
+            || !crate::plugins::is_on(enabled, p)
         {
             continue;
         }
