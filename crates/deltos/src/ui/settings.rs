@@ -1535,7 +1535,7 @@ impl SettingsPanel {
             ))
             .child(toggle_row(
                 "Confirm every write on production",
-                Some("On connections tagged Staging or Production, ask before any statement that changes data."),
+                Some("On connections in safe mode (by default those tagged Staging or Production), ask before any statement that changes data."),
                 ("confirm-prod", d.confirm_production_writes),
                 pick(|s| s.data.confirm_production_writes = !s.data.confirm_production_writes),
                 t,

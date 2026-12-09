@@ -1732,6 +1732,7 @@ mod tests {
                 kind: DriverKind::Postgres,
                 tag,
                 read_only,
+                safe_mode: deltos_settings::SafeMode::Auto,
             }),
             confirm_writes: true,
         }

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use deltos_data::{CancelHandle, Connection, DriverKind, ExecuteOptions};
 use deltos_dock::PanelId;
 use deltos_drivers::classify;
+use deltos_drivers::dry_run::{self, DryRun};
 use deltos_grid::{
     CacheConfig, GridCache, PageLoader, PageRequest, RowCount, Status, StreamConfig, StreamLoader,
 };
@@ -95,6 +96,8 @@ struct PlanTab {
     started: Instant,
     elapsed: Option<Duration>,
     state: PlanState,
+    /// Lines of the plan whose nodes below are folded away.
+    folded: std::collections::HashSet<usize>,
 }
 
 #[derive(Clone)]
@@ -162,6 +165,23 @@ enum Pending {
     Explain(Confirm),
 }
 
+/// What the confirm bar knows of how many rows the held write matches.
+enum DryState {
+    Counting,
+    Counted(u64),
+    Failed(String),
+}
+
+/// The count behind the confirm bar for an `UPDATE` or `DELETE` (see
+/// [`deltos_drivers::dry_run`]). Dropping it stops waiting for the answer.
+struct DryRunView {
+    statement: String,
+    dry: DryRun,
+    kind: DriverKind,
+    state: DryState,
+    _task: Task<()>,
+}
+
 impl Pending {
     fn confirm(&self) -> &Confirm {
         match self {
@@ -193,6 +213,8 @@ pub struct QueryPanel {
     picker_open: bool,
     /// What waits for the person to confirm it.
     confirm: Option<Pending>,
+    /// How many rows the write in the confirm bar matches.
+    dry_run: Option<DryRunView>,
     /// A statement of the run changed data, and whether it changed structure too: told to
     /// the open tables of the connection when the run ends.
     changed: Option<bool>,
@@ -273,6 +295,7 @@ impl QueryPanel {
             bounds: Bounds::default(),
             picker_open: false,
             confirm: None,
+            dry_run: None,
             changed: None,
             clear: None,
             save: None,
@@ -431,6 +454,7 @@ impl QueryPanel {
     /// Drops the question in the confirm bar. A run paused at it ends there, and the
     /// statements it had not run yet say so.
     fn drop_confirm(&mut self) {
+        self.dry_run = None;
         if let Some(Pending::Run { next, .. }) = self.confirm.take()
             && next > 0
         {
@@ -448,6 +472,7 @@ impl QueryPanel {
                 next: 0,
                 confirm,
             });
+            self.start_dry_run(cx);
             cx.notify();
             return;
         }
@@ -474,6 +499,7 @@ impl QueryPanel {
     /// checked; see [`Self::run_from`] for the others.
     fn execute(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
         self.confirm = None;
+        self.dry_run = None;
         self.cancel(None, cx);
         self.drop_unpinned();
         let many = statements.len() > 1;
@@ -502,6 +528,7 @@ impl QueryPanel {
     /// run there until the person answers in the confirm bar.
     fn run_from(&mut self, statements: Rc<[String]>, from: usize, cx: &mut Context<Self>) {
         self.confirm = None;
+        self.dry_run = None;
         let many = statements.len() > 1;
         let task = cx.spawn(async move |this, cx| {
             let end = async {
@@ -555,8 +582,93 @@ impl QueryPanel {
             next: index,
             confirm,
         });
+        self.start_dry_run(cx);
         cx.notify();
         true
+    }
+
+    /// Counts the rows the held write matches, for the confirm bar, when it is an
+    /// `UPDATE` or `DELETE` that can be counted. The count is a read capped at
+    /// [`dry_run::CAP`] rows; open results are read on and closed first, as before any
+    /// statement.
+    fn start_dry_run(&mut self, cx: &mut Context<Self>) {
+        let Some(Pending::Run { confirm, .. }) = &self.confirm else {
+            self.dry_run = None;
+            return;
+        };
+        let statement = confirm.statement.clone();
+        if self
+            .dry_run
+            .as_ref()
+            .is_some_and(|d| d.statement == statement)
+        {
+            return;
+        }
+        self.dry_run = None;
+        let Ok((_, conn)) = self.open_connection(cx) else {
+            return;
+        };
+        if confirm.environment.as_ref().is_some_and(|e| e.read_only) {
+            return;
+        }
+        let kind = conn.kind();
+        let Some(dry) = dry_run::dry_run(&statement, kind) else {
+            return;
+        };
+        let sql = dry.statement.clone();
+        let wanted = statement.clone();
+        let task = cx.spawn(async move |this, cx| {
+            if close_open_results(&this, cx).await.is_none() {
+                return;
+            }
+            let Ok(job) = this.update(cx, |_, cx| {
+                cx.global::<Net>().run(async move {
+                    let options = ExecuteOptions {
+                        batch_size: 1,
+                        namespace: None,
+                    };
+                    let stream = conn
+                        .execute(&sql, &options)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut batches = stream.batches;
+                    let first = match batches.next().await {
+                        Some(batch) => batch.map_err(|e| e.to_string())?.rows.into_iter().next(),
+                        None => None,
+                    };
+                    match first {
+                        // MongoDB's `$count` gives no document when nothing matches.
+                        None => Ok(0),
+                        Some(row) => row
+                            .first()
+                            .and_then(count_of)
+                            .ok_or_else(|| "the count was not a number".to_owned()),
+                    }
+                })
+            }) else {
+                return;
+            };
+            let result = job
+                .await
+                .unwrap_or_else(|| Err("the request was cancelled".into()));
+            this.update(cx, |this, cx| {
+                if let Some(d) = this.dry_run.as_mut().filter(|d| d.statement == wanted) {
+                    d.state = match result {
+                        Ok(n) => DryState::Counted(n),
+                        Err(e) => DryState::Failed(e),
+                    };
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.dry_run = Some(DryRunView {
+            statement,
+            dry,
+            kind,
+            state: DryState::Counting,
+            _task: task,
+        });
     }
 
     /// Sends one statement. Returns the answer to wait for and when it started.
@@ -1079,6 +1191,7 @@ impl QueryPanel {
                 started,
                 elapsed: None,
                 state: PlanState::Running,
+                folded: Default::default(),
             }),
         );
         self.active_tab = Some(id);
@@ -1180,6 +1293,7 @@ impl QueryPanel {
                 }
                 if let Some(Body::Plan(p)) = this.tab_mut(Some(id)).map(|t| &mut t.body) {
                     p.elapsed = Some(p.started.elapsed());
+                    p.folded.clear();
                     p.state = match result {
                         Ok(plan) => PlanState::Ready(plan),
                         Err(e) => PlanState::Failed(e),
@@ -1599,6 +1713,14 @@ impl QueryPanel {
             ),
             _ => format!("{} Run it anyway?", confirm.reason),
         };
+        let count = self
+            .dry_run
+            .as_ref()
+            .filter(|d| d.statement == confirm.statement)
+            .map(|d| {
+                let (text, color) = dry_run_text(d);
+                (text, if color { t.warning } else { t.text_muted })
+            });
         Some(
             div()
                 .flex_none()
@@ -1617,7 +1739,17 @@ impl QueryPanel {
                         .text_color(tint.unwrap_or(t.warning)),
                 )
                 .children(env.map(|e| environment::named(e, t)))
-                .child(div().flex_1().min_w_0().text_color(t.text).child(message))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_color(t.text).child(message))
+                        .children(count.map(|(text, color)| {
+                            div().text_color(color).child(SharedString::from(text))
+                        })),
+                )
                 .child(
                     button("confirm-cancel", "Cancel", ButtonStyle::Ghost, t).on_click(
                         cx.listener(|this, _, _, cx| {
@@ -1770,7 +1902,23 @@ impl QueryPanel {
                         empty_state("Asking for the plan…", None, t).into_any_element()
                     }
                     PlanState::Failed(e) => error_box(e, t),
-                    PlanState::Ready(plan) => plan_view::tree(plan, t),
+                    PlanState::Ready(plan) => {
+                        let weak = cx.entity().downgrade();
+                        let tab_id = tab.id;
+                        let on_fold: plan_view::OnFold = Rc::new(move |line, _, cx| {
+                            weak.update(cx, |this, cx| {
+                                if let Some(Body::Plan(p)) =
+                                    this.tab_mut(Some(tab_id)).map(|t| &mut t.body)
+                                    && !p.folded.remove(&line)
+                                {
+                                    p.folded.insert(line);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        });
+                        plan_view::tree(plan, &p.folded, on_fold, t)
+                    }
                 };
                 div()
                     .size_full()
@@ -2010,6 +2158,54 @@ impl QueryPanel {
             })
             .children(environment::status(env.as_ref(), t))
             .into_any_element()
+    }
+}
+
+/// A count from the first cell of a result: an integer, or text or a float that holds
+/// one.
+fn count_of(v: &deltos_data::Value) -> Option<u64> {
+    use deltos_data::Value;
+    match v {
+        Value::Int(n) => Some((*n).max(0) as u64),
+        Value::Float(f) if f.is_finite() => Some(f.max(0.0) as u64),
+        Value::Text(t) => t.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The line under the confirm bar's question, and whether it should stand out.
+fn dry_run_text(d: &DryRunView) -> (String, bool) {
+    let noun = |n: u64| match (d.kind == DriverKind::Mongodb, n == 1) {
+        (true, true) => "document",
+        (true, false) => "documents",
+        (false, true) => "row",
+        (false, false) => "rows",
+    };
+    match &d.state {
+        DryState::Counting => (format!("Counting the {} it matches…", noun(2)), false),
+        DryState::Failed(e) => (
+            format!("Couldn't count the {} it matches: {e}", noun(2)),
+            false,
+        ),
+        DryState::Counted(0) if d.dry.upsert => (
+            format!("Dry run: no {} match, so one is inserted.", noun(2)),
+            true,
+        ),
+        DryState::Counted(0) => (format!("Dry run: no {} match.", noun(2)), false),
+        DryState::Counted(n) => {
+            let over = d.dry.cap.is_some_and(|cap| *n > cap);
+            let amount = match d.dry.cap {
+                Some(cap) if over => format!("more than {}", thousands(cap)),
+                _ => thousands(*n),
+            };
+            let shown = if over { 2 } else { *n };
+            let mut text = format!("Dry run: matches {amount} {}", noun(shown));
+            if d.dry.first_only && *n > 1 {
+                text.push_str("; only the first changes");
+            }
+            text.push('.');
+            (text, true)
+        }
     }
 }
 
@@ -2556,6 +2752,7 @@ mod tests {
             kind: DriverKind::Postgres,
             tag,
             read_only,
+            safe_mode: deltos_settings::SafeMode::Auto,
         };
         // A plain run of this write asks nothing here; measuring it still does.
         let dev = env(ConnectionTag::Development, false);

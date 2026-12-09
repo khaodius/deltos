@@ -660,7 +660,7 @@ impl Safety {
         self.environment.as_ref().map(|e| e.name.clone())
     }
 
-    /// The environment, when it is staging or production.
+    /// The environment, when it is in safe mode.
     pub fn sensitive(&self) -> Option<&Environment> {
         self.environment.as_ref().filter(|e| e.is_sensitive())
     }
