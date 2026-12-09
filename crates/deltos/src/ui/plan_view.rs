@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, FontWeight, Hsla, IntoElement, SharedString, Window, div, prelude::*, px,
+};
 
 use crate::lang::plan::{Plan, PlanNode, PlanSource};
 use crate::theme::Theme;
@@ -217,7 +219,8 @@ fn row(
     let slow =
         share.is_some_and(|s| s >= SLOW_SHARE) && node.self_time_ms.is_some_and(|ms| ms >= SLOW_MS);
     let strip = if measured { t.warning } else { t.accent };
-    let title_color = if hot || slow { t.warning } else { t.text };
+    // Measured time is a warning; estimated cost is only information.
+    let title_color = if hot || slow { strip } else { t.text };
     let misestimate = node.misestimate();
     let folded = fold.as_ref().is_some_and(|f| f.folded);
     let hidden = fold.as_ref().map_or(0, |f| f.hidden);
@@ -265,7 +268,7 @@ fn row(
         .gap(px(10.))
         .border_b_1()
         .border_color(t.grid_line)
-        .when(hot, |el| el.bg(t.warning.opacity(0.07)))
+        .when(hot, |el| el.bg(strip.opacity(0.07)))
         .when(slow && !hot, |el| el.bg(t.warning.opacity(0.04)))
         // The node's share of the whole plan, as a strip whose strength follows it.
         .child(
@@ -312,9 +315,9 @@ fn row(
                                         div()
                                             .px(px(5.))
                                             .rounded(t.radius_small)
-                                            .bg(t.warning.opacity(0.15))
+                                            .bg(strip.opacity(0.15))
                                             .text_size(t.small_size)
-                                            .text_color(t.warning)
+                                            .text_color(strip)
                                             .child("most expensive"),
                                     )
                                 })
@@ -388,7 +391,7 @@ fn row(
             el.child(metric(
                 node.cost.map(number),
                 node.self_cost.map(|c| fraction(c, max_cost)),
-                hot,
+                hot.then_some(strip),
                 t,
             ))
         })
@@ -401,7 +404,7 @@ fn row(
                 (None, None) => None,
             };
             el.child(
-                metric(text, None, hot, t)
+                metric(text, None, hot.then_some(strip), t)
                     .w(metric_width(true))
                     .when(off, |m| m.text_color(t.warning)),
             )
@@ -410,14 +413,15 @@ fn row(
             el.child(metric(
                 node.time_ms.map(millis),
                 node.self_time_ms.map(|v| fraction(v, max_time)),
-                hot,
+                hot.then_some(strip),
                 t,
             ))
         })
 }
 
 /// A number with a bar under it for its share of the largest.
-fn metric(text: Option<String>, share: Option<f32>, hot: bool, t: &Theme) -> gpui::Div {
+/// `hot` is the bar's color for the most expensive node.
+fn metric(text: Option<String>, share: Option<f32>, hot: Option<Hsla>, t: &Theme) -> gpui::Div {
     div()
         .w(metric_width(false))
         .flex_none()
@@ -435,11 +439,13 @@ fn metric(text: Option<String>, share: Option<f32>, hot: bool, t: &Theme) -> gpu
                 .h(px(3.))
                 .rounded_full()
                 .bg(t.border)
-                .child(div().h_full().w(px(80. * share)).rounded_full().bg(if hot {
-                    t.warning
-                } else {
-                    t.accent
-                }))
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(80. * share))
+                        .rounded_full()
+                        .bg(hot.unwrap_or(t.accent)),
+                )
         }))
 }
 

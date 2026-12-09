@@ -1863,7 +1863,7 @@ impl QueryPanel {
                             )
                             .tooltip(|_, cx| {
                                 Tooltip::view(
-                                    "Count the rows it would change, without changing them. Open results are read on and closed first, as before any statement.",
+                                    "Count the rows it would change, without changing them. Open results are read on and closed first, as before any statement. Inside a transaction, a count that fails or is stopped ends the transaction, as any statement would.",
                                     cx,
                                 )
                             })

@@ -451,7 +451,8 @@ pub fn open_or_ask(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
 
 /// Takes the saved query waiting for its values, if there is one.
 pub fn take_fill_request(cx: &mut App) -> Option<Snippet> {
-    store(cx)?.update(cx, |s, _| s.fill_request.take())
+    let store = store(cx).filter(|s| s.read(cx).fill_request.is_some())?;
+    store.update(cx, |s, _| s.fill_request.take())
 }
 
 /// Remembers the query editor used last, for [`insert_at_cursor`].

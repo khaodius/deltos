@@ -109,6 +109,8 @@ pub struct HistoryPanel {
     menu: Option<String>,
     renaming: Option<Rename>,
     filling: Option<Fill>,
+    /// The form was opened without a window at hand; the next render focuses it.
+    focus_fill: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -134,7 +136,10 @@ impl HistoryPanel {
             }),
         ];
         if let Some(store) = snippets::store(cx) {
-            subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
+            subs.push(cx.observe(&store, |this, _, cx| {
+                this.take_fill_request(cx);
+                cx.notify();
+            }));
         }
         let mut this = Self {
             state,
@@ -146,9 +151,12 @@ impl HistoryPanel {
             menu: None,
             renaming: None,
             filling: None,
+            focus_fill: false,
             _subs: subs,
         };
         this.refilter(cx);
+        // A panel opened to ask for a saved query's values.
+        this.take_fill_request(cx);
         this
     }
 
@@ -218,6 +226,29 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_fill(snippet, insert, cx);
+        self.focus_fill(window, cx);
+    }
+
+    /// Puts the focus in the first field of the form, when there is one.
+    fn focus_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, first)) = self.filling.as_ref().and_then(|f| f.fields.first()) {
+            window.focus(&first.focus_handle(cx));
+        }
+        self.focus_fill = false;
+    }
+
+    /// Asks for a saved query that was opened elsewhere, such as from the command palette.
+    fn take_fill_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(snippet) = snippets::take_fill_request(cx) {
+            self.tab = Tab::Saved;
+            self.start_fill(Rc::new(snippet), false, cx);
+            self.focus_fill = true;
+        }
+    }
+
+    /// [`Self::use_snippet`] without the focus, which needs the window.
+    fn start_fill(&mut self, snippet: Rc<Snippet>, insert: bool, cx: &mut Context<Self>) {
         self.menu = None;
         let wanted = snippets::placeholders(&snippet.text);
         if wanted.is_empty() {
@@ -251,9 +282,6 @@ impl HistoryPanel {
                 InputEvent::Changed => {}
             }));
             fields.push((p, input));
-        }
-        if let Some((_, first)) = fields.first() {
-            window.focus(&first.focus_handle(cx));
         }
         self.filling = Some(Fill {
             snippet,
@@ -995,9 +1023,8 @@ fn civil(days: i64) -> (i64, u32, u32) {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
-        if let Some(snippet) = snippets::take_fill_request(cx) {
-            self.tab = Tab::Saved;
-            self.use_snippet(Rc::new(snippet), false, window, cx);
+        if self.focus_fill {
+            self.focus_fill(window, cx);
         }
         let header = self.header(&t, window, cx);
         let list = match self.tab {

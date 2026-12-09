@@ -120,6 +120,44 @@ fn tail_words(dialect: Dialect) -> &'static [&'static str] {
 /// confirmed anything. Keywords that may stand before a parenthesis are listed too.
 const PURE_CALLS: &[&str] = &[
     // Keywords.
+    "div",
+    "escape",
+    "glob",
+    "group",
+    "ilike",
+    "interval",
+    "limit",
+    "offset",
+    "regexp",
+    "rlike",
+    "using",
+    "xor",
+    // Type names in casts.
+    "char",
+    "decimal",
+    "numeric",
+    "varchar",
+    // More built-ins that only compute.
+    "age",
+    "array_length",
+    "btrim",
+    "curdate",
+    "current_timestamp",
+    "date_add",
+    "date_sub",
+    "datediff",
+    "day",
+    "from_unixtime",
+    "if",
+    "instr",
+    "md5",
+    "month",
+    "regexp_replace",
+    "split_part",
+    "strpos",
+    "typeof",
+    "unix_timestamp",
+    "year",
     "all",
     "and",
     "any",
@@ -206,17 +244,52 @@ const PURE_CALLS: &[&str] = &[
     "upper",
 ];
 
-/// Whether every call in `tokens` is one of [`PURE_CALLS`]. A quoted name before a
-/// parenthesis is a call of something else.
-fn only_pure_calls(tokens: &[Token]) -> bool {
-    tokens.windows(2).all(|w| {
-        w[1].kind != Kind::Open
-            || match w[0].kind {
-                Kind::Word => PURE_CALLS.iter().any(|f| w[0].text.eq_ignore_ascii_case(f)),
-                Kind::Other => !w[0].text.starts_with(['"', '`', '[']),
-                _ => true,
-            }
+/// Whether every call in `tokens` is one of [`PURE_CALLS`], and nothing else in them
+/// changes state. A quoted name before a parenthesis, or a name qualified with a schema
+/// (`app.lower(x)`), is a call of something else. MySQL's `:=` and `@variables` change
+/// session variables.
+///
+/// What this cannot see: PostgreSQL's `t.func` written as a column, user-defined
+/// operators and casts, and a function of the database's own that is named like a
+/// keyword in the list. Those run in the count as they would in the write.
+fn only_pure_calls(tokens: &[Token], dialect: Dialect) -> bool {
+    let assigns = tokens
+        .windows(2)
+        .any(|w| w[0].text == ":" && w[1].kind == Kind::Equals);
+    let variables = dialect == Dialect::Mysql && tokens.iter().any(|x| x.text.starts_with('@'));
+    if assigns || variables {
+        return false;
+    }
+    tokens.iter().enumerate().all(|(i, x)| {
+        if !tokens.get(i + 1).is_some_and(|n| n.kind == Kind::Open) {
+            return true;
+        }
+        let qualified = i > 0 && tokens[i - 1].text == ".";
+        match x.kind {
+            Kind::Word => !qualified && PURE_CALLS.iter().any(|f| x.text.eq_ignore_ascii_case(f)),
+            Kind::Other => !x.text.starts_with(['"', '`', '[']),
+            _ => true,
+        }
     })
+}
+
+/// Whether the parentheses in `tokens` pair up. The tokenizer does not go below depth
+/// 0, so a stray `)` would otherwise end the condition early in the count.
+fn balanced(tokens: &[Token]) -> bool {
+    let mut open = 0i64;
+    for x in tokens {
+        match x.kind {
+            Kind::Open => open += 1,
+            Kind::Close => {
+                open -= 1;
+                if open < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    open == 0
 }
 
 fn parts<'a>(text: &'a str, t: &[Token<'a>], dialect: Dialect) -> Option<Parts<'a>> {
@@ -225,6 +298,9 @@ fn parts<'a>(text: &'a str, t: &[Token<'a>], dialect: Dialect) -> Option<Parts<'
         return None;
     }
     let depth = head.depth;
+    if !balanced(t) {
+        return None;
+    }
     let tails = tail_words(dialect);
     if dialect == Dialect::Mysql && t.iter().any(|x| x.depth == depth && x.is("RETURNING")) {
         return None;
@@ -385,7 +461,7 @@ fn tail<'a>(
             i += 1;
         }
         let tokens = t.get(start..i)?;
-        if !only_pure_calls(tokens) {
+        if !only_pure_calls(tokens, dialect) {
             return None;
         }
         condition = Some(span(text, tokens)?);
@@ -602,6 +678,18 @@ mod tests {
             assert!(pg(sql).is_none(), "{sql}");
         }
         assert!(my("DELETE FROM t WHERE sleep(100) = 0").is_none());
+        // Second round: qualified calls, assignments and stray parentheses.
+        assert!(pg("DELETE FROM t WHERE myschema.lower(x) = 'a'").is_none());
+        assert!(my("DELETE FROM t WHERE app.replace(x) = 'a'").is_none());
+        assert!(my("DELETE FROM t WHERE (@a := @a + 1) > 0").is_none());
+        assert!(my("DELETE FROM t WHERE @limit > 0").is_none());
+        assert!(pg("DELETE FROM t WHERE a = 1) UNION ALL (SELECT 1 FROM big").is_none());
+        assert!(pg("DELETE FROM t WHERE (a = 1").is_none());
+        // Common conditions that compute only.
+        assert!(my("DELETE FROM logs WHERE at < DATE_SUB(NOW(), INTERVAL 30 DAY)").is_some());
+        assert!(pg("DELETE FROM t WHERE x::numeric(10,2) > 1 AND a ILIKE ('%' || b)").is_some());
+        // PostgreSQL's `@` is an operator, not a variable.
+        assert!(pg("DELETE FROM t WHERE @ a > 1").is_some());
         // Built-ins that only compute are fine.
         assert!(
             pg("DELETE FROM t WHERE lower(name) IN (SELECT lower(n) FROM u WHERE EXISTS (SELECT 1)) AND at < now()")

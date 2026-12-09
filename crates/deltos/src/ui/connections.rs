@@ -1276,7 +1276,9 @@ impl ConnectionsPanel {
         let read_only = f.read_only;
         let safe_mode = f.safe_mode;
         let safe_on = safe_mode.is_on(f.tag);
-        let confirm_writes = self.state.read(cx).settings.data.confirm_production_writes;
+        let data = &self.state.read(cx).settings.data;
+        let (confirm_writes, confirm_destructive) =
+            (data.confirm_production_writes, data.confirm_destructive);
         let weak_safe = cx.entity().downgrade();
         let masked = f.password.read(cx).is_masked();
         let kind = f.kind;
@@ -1475,8 +1477,11 @@ impl ConnectionsPanel {
                                         (_, true, true) => {
                                             "A colored border, and every write and ALTER is confirmed. UPDATE and DELETE offer a dry run."
                                         }
-                                        (_, true, false) => {
+                                        (_, true, false) if confirm_destructive => {
                                             "A colored border, and ALTER is confirmed. Settings → Data can confirm every write too."
+                                        }
+                                        (_, true, false) => {
+                                            "A colored border. Confirmations are off in Settings → Data."
                                         }
                                     }),
                             )
