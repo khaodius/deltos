@@ -4,7 +4,7 @@ Packages for every version are attached to its
 [release](https://github.com/khaodius/deltos/releases), with SHA-256 checksums and a signed
 update manifest.
 
-## 0.2.4 - 2026-12-09
+## Unreleased
 
 - **Safe mode per connection.** A connection's form has Safe mode: By tag (on for Staging
   and Production, as before), On or Off. A window that shows a connection in safe mode,
