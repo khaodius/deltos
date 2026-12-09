@@ -51,6 +51,7 @@ pub enum PanelKind {
     /// A server's sessions, lock waits and long-running statements, refreshed on an
     /// interval, with a way to stop them. One per connection.
     Monitor {
+        #[serde(default)]
         connection: String,
     },
 }
@@ -175,7 +176,7 @@ impl SavedLayout {
         PanelId(
             self.panels
                 .iter()
-                .map(|p| p.id.0 + 1)
+                .map(|p| p.id.0.saturating_add(1))
                 .max()
                 .unwrap_or(1)
                 .max(16),

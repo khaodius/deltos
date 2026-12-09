@@ -641,9 +641,27 @@ async fn filter_operators_keep_the_right_rows() {
 #[tokio::test]
 async fn monitor_sees_and_stops_a_long_statement() {
     use crate::monitor::{self, Stop, View};
-    let (Some(conn), Some(other)) = (connect().await, connect().await) else {
+    // The app monitors on a connection the server keeps read-only; stopping must work
+    // there.
+    let (Some(url), Some(other)) = (test_url(), connect().await) else {
         return;
     };
+    let config = ConnectionConfig {
+        url: Some(url),
+        tls: TlsMode::Prefer,
+        options: vec![("read_only".into(), "true".into())],
+        ..Default::default()
+    };
+    let conn = PostgresDriver.connect(&config).await.expect("connect");
+    assert!(
+        conn.execute(
+            "CREATE TABLE deltos_ro_probe (a int)",
+            &ExecuteOptions::default()
+        )
+        .await
+        .is_err(),
+        "the server refuses writes on it"
+    );
     let version = conn.server_version();
     let sleeper = tokio::spawn(async move {
         let started = Instant::now();

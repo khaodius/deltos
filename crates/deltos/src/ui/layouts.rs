@@ -762,7 +762,8 @@ impl Render for LayoutsPage {
                 .child(
                     "A workspace keeps everything that is open: tabs, query text, panel \
                      windows where they sit on each screen, and the connections. Opening one \
-                     puts it in place of what is open; a table with staged changes stays.",
+                     puts it in place of what is open; tables with staged changes and query \
+                     tabs with text of their own stay.",
                 ),
         );
         for (ix, w) in saved_workspaces.iter().enumerate() {

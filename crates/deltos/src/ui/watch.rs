@@ -3,9 +3,11 @@
 //! replication lag, kept in view while working elsewhere or in a window of its own.
 //!
 //! Only reads are watched: a statement [`classify`] does not know to be a read is not
-//! run, so a watch can never repeat a write. Each run reads the first batch of the result
-//! and drops the rest, and a run still going when the next is due makes that one wait,
-//! so a slow server is never sent a pile of statements. Samples live in memory, at most
+//! run, and the watch runs on a connection of its own that the server keeps read-only
+//! (see [`crate::ui::aside`]), so neither the person's query tabs nor their transactions
+//! are touched. Each run reads the first batch of the result and drops the rest, and a
+//! run still going when the next is due makes that one wait (up to [`RUN_LIMIT`]), so a
+//! slow server is never sent a pile of statements. Samples live in memory, at most
 //! [`SAMPLES`] of them.
 
 use std::collections::VecDeque;
@@ -24,12 +26,15 @@ use gpui::{
 use crate::net::Net;
 use crate::state::{AppState, StateEvent};
 use crate::theme::{Theme, theme};
+use crate::ui::aside::{Aside, HasAside, Ready};
 use crate::ui::icons::{Icon, icon};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::{MenuItem, Tooltip, caption, dot, field, icon_button, menu, thousands};
 
 /// How many samples the sparkline keeps.
 pub const SAMPLES: usize = 240;
+/// How long one run may take before it is given up and the next one goes.
+pub const RUN_LIMIT: Duration = Duration::from_secs(30);
 
 /// One run's outcome.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,11 +93,8 @@ pub fn normalize(values: &[Option<f64>]) -> Vec<Option<f32>> {
         .iter()
         .map(|v| {
             v.map(|v| {
-                if hi > lo {
-                    ((v - lo) / (hi - lo)) as f32
-                } else {
-                    0.5
-                }
+                let y = ((v - lo) / (hi - lo)) as f32;
+                if hi > lo && y.is_finite() { y } else { 0.5 }
             })
         })
         .collect()
@@ -115,8 +117,9 @@ pub struct WatchPanel {
     running_statement: String,
     interval: u32,
     paused: bool,
-    /// When the run in flight started.
-    in_flight: Option<Instant>,
+    /// The generation of the run in flight.
+    in_flight: Option<u64>,
+    aside: Aside,
     samples: VecDeque<Sample>,
     /// The first column's name, for the caption.
     column: Option<SharedString>,
@@ -151,7 +154,13 @@ impl WatchPanel {
             cx.subscribe(&state, |this, _, e, cx| {
                 // A connection that opens starts the watch at once.
                 if matches!(e, StateEvent::Sessions) {
-                    if this.samples.is_empty() && this.in_flight.is_none() {
+                    let gone = this
+                        .connection
+                        .as_ref()
+                        .is_none_or(|id| this.state.read(cx).session(id).is_none());
+                    if gone {
+                        this.aside.release(cx);
+                    } else if this.samples.is_empty() && this.in_flight.is_none() {
                         this.run(cx);
                     }
                     cx.notify();
@@ -166,6 +175,7 @@ impl WatchPanel {
             interval: watch_interval(interval),
             paused: false,
             in_flight: None,
+            aside: Aside::default(),
             samples: VecDeque::new(),
             column: None,
             last_took: None,
@@ -243,6 +253,11 @@ impl WatchPanel {
         self.restart(cx);
     }
 
+    fn opened(&mut self, cx: &mut Context<Self>) {
+        self.run(cx);
+        cx.notify();
+    }
+
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
         if !self.paused {
@@ -256,6 +271,10 @@ impl WatchPanel {
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        // A run of the old statement still going no longer holds the new one back; its
+        // result is dropped when it comes.
+        self.in_flight = None;
+        self.aside.retry();
         self.run(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -292,12 +311,8 @@ impl WatchPanel {
             self.error = None;
             return;
         };
-        let Some((conn, kind)) = self
-            .state
-            .read(cx)
-            .session(&id)
-            .map(|s| (s.conn.clone(), s.kind))
-        else {
+        let Some(kind) = self.state.read(cx).session(&id).map(|s| s.kind) else {
+            self.aside.release(cx);
             return;
         };
         let statement = self.running_statement.clone();
@@ -306,43 +321,62 @@ impl WatchPanel {
             cx.notify();
             return;
         }
+        let conn = match self.aside.get(&self.state, &id, Self::opened, cx) {
+            Ready::Conn(c) => c,
+            Ready::Opening | Ready::NoSession => return,
+            Ready::Failed(e) => {
+                self.error = Some(format!("Could not open the watch's connection: {e}").into());
+                cx.notify();
+                return;
+            }
+        };
         let started = Instant::now();
-        self.in_flight = Some(started);
         let generation = self.generation;
+        self.in_flight = Some(generation);
         let job = cx.global::<Net>().run(async move {
-            let options = ExecuteOptions {
-                batch_size: 1,
-                namespace: None,
-            };
-            let mut stream = conn
-                .execute(&statement, &options)
-                .await
-                .map_err(|e| e.to_string())?;
-            let column = stream.columns.first().map(|c| c.name.clone());
-            // Only the first row matters; the rest of the result is dropped unread.
-            let first = match stream.batches.next().await {
-                Some(Ok(batch)) => batch.rows.into_iter().next(),
-                Some(Err(e)) => return Err(e.to_string()),
-                None => None,
-            };
-            let value = first.and_then(|r| r.first().cloned());
-            Ok((column, value, stream.affected))
+            tokio::time::timeout(RUN_LIMIT, async move {
+                let options = ExecuteOptions {
+                    batch_size: 1,
+                    namespace: None,
+                };
+                let mut stream = conn
+                    .execute(&statement, &options)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let column = stream.columns.first().map(|c| c.name.clone());
+                // Only the first row matters; the rest of the result is dropped unread.
+                let first = match stream.batches.next().await {
+                    Some(Ok(batch)) => batch.rows.into_iter().next(),
+                    Some(Err(e)) => return Err(e.to_string()),
+                    None => None,
+                };
+                let value = first.and_then(|r| r.first().cloned());
+                Ok((column, value))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "No answer within {} s; trying again.",
+                    RUN_LIMIT.as_secs()
+                ))
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
-                this.in_flight = None;
-                this.last_took = Some(started.elapsed());
+                if this.in_flight == Some(generation) {
+                    this.in_flight = None;
+                }
                 if this.generation != generation {
                     // The statement or connection changed while it ran: its result is
-                    // stale, and the run that change asked for goes now.
-                    this.run(cx);
+                    // stale.
                     return;
                 }
+                this.last_took = Some(started.elapsed());
                 match result {
                     None => this.error = Some("The run stopped unexpectedly.".into()),
                     Some(Err(e)) => this.error = Some(e.into()),
-                    Some(Ok((column, value, _))) => {
+                    Some(Ok((column, value))) => {
                         this.error = None;
                         this.column = column.map(Into::into);
                         let sample = match value {
@@ -537,6 +571,12 @@ impl WatchPanel {
     }
 }
 
+impl HasAside for WatchPanel {
+    fn aside(&mut self) -> &mut Aside {
+        &mut self.aside
+    }
+}
+
 impl Focusable for WatchPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -631,15 +671,17 @@ impl Render for WatchPanel {
             .px(px(10.))
             .py(px(8.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.))
             .border_b_1()
             .border_color(t.border)
             .child(self.picker(&t, cx))
+            // Narrow, the intervals wrap under the statement rather than squeeze it.
             .child(
                 field(&self.statement, &t, window, cx)
                     .flex_1()
-                    .min_w(px(120.)),
+                    .min_w(px(220.)),
             )
             .child(self.intervals(&t, cx))
             .child(pause);
@@ -656,6 +698,8 @@ impl Render for WatchPanel {
             (None, true, true) => "…".into(),
         };
         let big = latest.is_some();
+        // The last value stays, dimmed, while the watch cannot refresh it.
+        let stale = self.error.is_some() || !connected || self.paused;
         let body = div()
             .flex_1()
             .min_h_0()
@@ -676,7 +720,7 @@ impl Render for WatchPanel {
                         el.font_family(t.mono_font.clone())
                             .text_size(t.s(30.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
+                            .text_color(if stale { t.text_muted } else { t.text })
                     })
                     .when(!big, |el| el.text_size(t.ui_size).text_color(t.text_muted))
                     .child(headline),

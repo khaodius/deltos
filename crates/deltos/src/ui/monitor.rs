@@ -2,8 +2,11 @@
 //! statements running longer than a threshold, refreshed on an interval, with a way to
 //! cancel a statement or end a session.
 //!
-//! What it asks each kind of server is in [`deltos_drivers::monitor`]. Stopping always
-//! asks first, names the connection's environment, and is off on read-only connections.
+//! What it asks each kind of server is in [`deltos_drivers::monitor`]. It runs on a
+//! connection of its own ([`crate::ui::aside`]), so refreshing never touches what the
+//! person runs in a query tab. Stopping always asks first, names the connection's
+//! environment and the session's user and statement, and is off on read-only
+//! connections.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -20,6 +23,7 @@ use crate::net::Net;
 use crate::safety::Environment;
 use crate::state::{AppState, StateEvent};
 use crate::theme::{Theme, theme};
+use crate::ui::aside::{Aside, HasAside, Ready};
 use crate::ui::icons::Icon;
 use crate::ui::{ButtonStyle, Tooltip, button, dot, empty_state, icon_button, segmented};
 
@@ -29,6 +33,8 @@ const REFRESH: [(&str, u32); 4] = [("Off", 0), ("2 s", 2), ("5 s", 5), ("15 s", 
 const SLOW: [(&str, u32); 4] = [("1 s", 1), ("5 s", 5), ("30 s", 30), ("1 min", 60)];
 /// The widest a column gets, in characters.
 const WIDEST: usize = 48;
+/// How long a refresh or a stop may take before it is given up.
+const RUN_LIMIT: Duration = Duration::from_secs(30);
 
 /// One view's rows, as text, with the id each row's stop acts on.
 #[derive(Debug, Default)]
@@ -41,6 +47,37 @@ pub struct Table {
 }
 
 impl Table {
+    /// What row `ix` says about the session a stop acts on: its user and statement,
+    /// from the columns the views name so.
+    pub fn describe(&self, ix: usize, view: View) -> String {
+        let Some(row) = self.rows.get(ix) else {
+            return String::new();
+        };
+        let cell = |names: &[&str]| {
+            names.iter().find_map(|n| {
+                let i = self.columns.iter().position(|c| c.as_ref() == *n)?;
+                row.get(i).filter(|v| !v.is_empty()).cloned()
+            })
+        };
+        // In the lock view the id is the session holding the lock.
+        let statement = match view {
+            View::Locks => cell(&["blocking_query"]),
+            _ => cell(&["query", "command", "desc"]),
+        };
+        let mut parts = Vec::new();
+        if let Some(u) = cell(&["user", "client"]) {
+            parts.push(u.to_string());
+        }
+        if let Some(q) = statement {
+            let mut q: String = q.chars().take(80).collect();
+            if q.chars().count() >= 80 {
+                q.push('…');
+            }
+            parts.push(format!("“{q}”"));
+        }
+        parts.join(", ")
+    }
+
     pub fn new(columns: Vec<String>, rows: Vec<Box<[Value]>>) -> Self {
         let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
         let mut ids = Vec::with_capacity(rows.len());
@@ -79,6 +116,8 @@ struct Pending {
     id: Value,
     stop: Stop,
     statement: String,
+    /// The session's user and statement, so the person sees what they are stopping.
+    who: String,
 }
 
 pub struct MonitorPanel {
@@ -89,8 +128,9 @@ pub struct MonitorPanel {
     refresh: u32,
     table: Option<Rc<Table>>,
     error: Option<SharedString>,
-    in_flight: bool,
-    loaded_at: Option<Instant>,
+    /// The generation of the refresh in flight.
+    in_flight: Option<u64>,
+    aside: Aside,
     took: Option<Duration>,
     pending: Option<Pending>,
     note: Option<SharedString>,
@@ -103,7 +143,12 @@ impl MonitorPanel {
     pub fn new(state: Entity<AppState>, connection: String, cx: &mut Context<Self>) -> Self {
         let subs = vec![cx.subscribe(&state, |this, _, e, cx| {
             if matches!(e, StateEvent::Sessions) {
-                if this.table.is_none() && !this.in_flight {
+                if this.state.read(cx).session(&this.connection).is_none() {
+                    // Its ids mean nothing once the connection is gone.
+                    this.table = None;
+                    this.pending = None;
+                    this.aside.release(cx);
+                } else if this.table.is_none() && this.in_flight.is_none() {
                     this.load(cx);
                 }
                 cx.notify();
@@ -117,8 +162,8 @@ impl MonitorPanel {
             refresh: 5,
             table: None,
             error: None,
-            in_flight: false,
-            loaded_at: None,
+            in_flight: None,
+            aside: Aside::default(),
             took: None,
             pending: None,
             note: None,
@@ -178,6 +223,8 @@ impl MonitorPanel {
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        self.in_flight = None;
+        self.aside.retry();
         self.load(cx);
         if self.refresh == 0 {
             cx.notify();
@@ -212,54 +259,67 @@ impl MonitorPanel {
         cx.notify();
     }
 
+    fn opened(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
-        if self.in_flight {
+        if self.in_flight.is_some() {
             return;
         }
         let Some((kind, version, _)) = self.session(cx) else {
+            self.aside.release(cx);
             return;
         };
         let Some(sql) = monitor::statement(kind, &version, self.view, self.slow_after) else {
             return;
         };
-        let Some(conn) = self
-            .state
-            .read(cx)
-            .session(&self.connection)
-            .map(|s| s.conn.clone())
-        else {
-            return;
+        let id = self.connection.clone();
+        let conn = match self.aside.get(&self.state, &id, Self::opened, cx) {
+            Ready::Conn(c) => c,
+            Ready::Opening | Ready::NoSession => return,
+            Ready::Failed(e) => {
+                self.error = Some(format!("Could not open the monitor's connection: {e}").into());
+                cx.notify();
+                return;
+            }
         };
-        self.in_flight = true;
         let generation = self.generation;
+        self.in_flight = Some(generation);
         let started = Instant::now();
         let job = cx.global::<Net>().run(async move {
-            let options = ExecuteOptions {
-                batch_size: ROW_LIMIT,
-                namespace: None,
-            };
-            let mut stream = conn
-                .execute(&sql, &options)
-                .await
-                .map_err(|e| e.to_string())?;
-            let columns: Vec<String> = stream.columns.iter().map(|c| c.name.clone()).collect();
-            let mut rows = Vec::new();
-            while rows.len() < ROW_LIMIT as usize {
-                match stream.batches.next().await {
-                    Some(Ok(batch)) => rows.extend(batch.rows),
-                    Some(Err(e)) => return Err(e.to_string()),
-                    None => break,
+            tokio::time::timeout(RUN_LIMIT, async move {
+                let options = ExecuteOptions {
+                    batch_size: ROW_LIMIT,
+                    namespace: None,
+                };
+                let mut stream = conn
+                    .execute(&sql, &options)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let columns: Vec<String> = stream.columns.iter().map(|c| c.name.clone()).collect();
+                let mut rows = Vec::new();
+                while rows.len() < ROW_LIMIT as usize {
+                    match stream.batches.next().await {
+                        Some(Ok(batch)) => rows.extend(batch.rows),
+                        Some(Err(e)) => return Err(e.to_string()),
+                        None => break,
+                    }
                 }
-            }
-            rows.truncate(ROW_LIMIT as usize);
-            Ok(Table::new(columns, rows))
+                rows.truncate(ROW_LIMIT as usize);
+                Ok(Table::new(columns, rows))
+            })
+            .await
+            .unwrap_or_else(|_| Err(format!("No answer within {} s.", RUN_LIMIT.as_secs())))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
-                this.in_flight = false;
+                if this.in_flight == Some(generation) {
+                    this.in_flight = None;
+                }
                 if this.generation != generation {
-                    this.load(cx);
                     return;
                 }
                 this.took = Some(started.elapsed());
@@ -267,7 +327,6 @@ impl MonitorPanel {
                     Some(Ok(table)) => {
                         this.error = None;
                         this.table = Some(Rc::new(table));
-                        this.loaded_at = Some(Instant::now());
                     }
                     Some(Err(e)) => this.error = Some(e.into()),
                     None => this.error = Some("The refresh stopped unexpectedly.".into()),
@@ -288,7 +347,10 @@ impl MonitorPanel {
         if read_only {
             return;
         }
-        let Some(id) = self.table.as_ref().and_then(|t| t.ids.get(ix)).cloned() else {
+        let Some(table) = self.table.clone() else {
+            return;
+        };
+        let Some(id) = table.ids.get(ix).cloned() else {
             return;
         };
         match monitor::stop_statement(kind, &id, stop) {
@@ -297,6 +359,7 @@ impl MonitorPanel {
                     id,
                     stop,
                     statement,
+                    who: table.describe(ix, self.view),
                 });
                 self.note = None;
             }
@@ -309,16 +372,15 @@ impl MonitorPanel {
         let Some(p) = self.pending.take() else {
             return;
         };
-        let Some(conn) = self
-            .state
-            .read(cx)
-            .session(&self.connection)
-            .filter(|s| !s.read_only)
-            .map(|s| s.conn.clone())
-        else {
-            self.note = Some("The connection is not open.".into());
-            cx.notify();
-            return;
+        let read_only = self.session(cx).is_none_or(|(_, _, ro)| ro);
+        let id = self.connection.clone();
+        let conn = match self.aside.get(&self.state, &id, Self::opened, cx) {
+            Ready::Conn(c) if !read_only => c,
+            _ => {
+                self.note = Some("The connection is not open.".into());
+                cx.notify();
+                return;
+            }
         };
         let what = match p.stop {
             Stop::Statement => "Cancel",
@@ -327,23 +389,36 @@ impl MonitorPanel {
         let id = p.id.preview(40);
         let statement = p.statement;
         let job = cx.global::<Net>().run(async move {
-            let options = ExecuteOptions::default();
-            let mut stream = conn
-                .execute(&statement, &options)
+            let run = async move {
+                let options = ExecuteOptions::default();
+                let mut stream = conn
+                    .execute(&statement, &options)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // The answer is one row at most; read it so the server finishes. A
+                // PostgreSQL stop answers false when the session had nothing to stop.
+                let mut stopped = true;
+                while let Some(batch) = stream.batches.next().await {
+                    let batch = batch.map_err(|e| e.to_string())?;
+                    if let Some(Value::Bool(false)) = batch.rows.first().and_then(|r| r.first()) {
+                        stopped = false;
+                    }
+                }
+                Ok::<bool, String>(stopped)
+            };
+            tokio::time::timeout(RUN_LIMIT, run)
                 .await
-                .map_err(|e| e.to_string())?;
-            // The answer is one row at most; read it so the server finishes.
-            while let Some(batch) = stream.batches.next().await {
-                batch.map_err(|e| e.to_string())?;
-            }
-            Ok::<(), String>(())
+                .unwrap_or_else(|_| Err(format!("no answer within {} s", RUN_LIMIT.as_secs())))
         });
         self.note = Some(format!("{what} {id}: sent…").into());
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
                 this.note = Some(match result {
-                    Some(Ok(())) => format!("{what} {id}: done.").into(),
+                    Some(Ok(true)) => format!("{what} {id}: done.").into(),
+                    Some(Ok(false)) => {
+                        format!("{what} {id}: nothing to stop, it had already finished.").into()
+                    }
                     Some(Err(e)) => format!("{what} {id} failed: {e}").into(),
                     None => format!("{what} {id} stopped unexpectedly.").into(),
                 });
@@ -457,6 +532,11 @@ impl MonitorPanel {
                     "End session",
                 ),
             };
+            let question = if p.who.is_empty() {
+                question
+            } else {
+                format!("{question} {}", p.who)
+            };
             return Some(
                 div()
                     .flex_none()
@@ -528,7 +608,6 @@ impl MonitorPanel {
         let char_w = f32::from(t.small_size) * 0.62;
         let width = move |chars: usize| px((chars.max(4) as f32 * char_w + 16.).min(420.));
         let (can_cancel, can_end) = can;
-        let actions_w = px(if can_cancel || can_end { 128. } else { 0. });
         let header = {
             let mut h = div()
                 .flex_none()
@@ -550,11 +629,14 @@ impl MonitorPanel {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .when(last, |el| el.flex_1().min_w(px(120.)))
-                        .when(!last, |el| el.w(width(table.widths[i])).flex_none())
+                        .when(!last, |el| {
+                            el.w(width(table.widths.get(i).copied().unwrap_or(8)))
+                                .flex_none()
+                        })
                         .child(c.clone()),
                 );
             }
-            h.child(div().w(actions_w).flex_none())
+            h
         };
         let weak: WeakEntity<Self> = cx.entity().downgrade();
         let t2 = t.clone();
@@ -566,6 +648,8 @@ impl MonitorPanel {
                     let mut row = div()
                         .id(("monitor-row", ix))
                         .group("monitor-row")
+                        .relative()
+                        .overflow_hidden()
                         .w_full()
                         .h(t.s(26.))
                         .flex()
@@ -588,17 +672,26 @@ impl MonitorPanel {
                                 .when(last, |el| {
                                     el.flex_1().min_w(px(120.)).text_color(t.text_muted)
                                 })
-                                .when(!last, |el| el.w(width(rows.widths[i])).flex_none())
+                                .when(!last, |el| {
+                                    el.w(width(rows.widths.get(i).copied().unwrap_or(8)))
+                                        .flex_none()
+                                })
                                 .child(c.clone()),
                         );
                     }
+                    // Over the row's right end on hover, so the buttons stay in reach
+                    // however wide the columns are.
                     let mut actions = div()
-                        .w(actions_w)
-                        .flex_none()
-                        .px(px(6.))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h_full()
+                        .pl(px(10.))
+                        .pr(px(6.))
                         .flex()
-                        .justify_end()
+                        .items_center()
                         .gap(px(4.))
+                        .bg(t.surface)
                         .invisible()
                         .group_hover("monitor-row", |s| s.visible());
                     if can_cancel {
@@ -618,6 +711,7 @@ impl MonitorPanel {
                         let w = weak.clone();
                         actions = actions.child(
                             button(("monitor-end", ix), "End", ButtonStyle::Danger, t)
+                                .bg(t.input)
                                 .h(t.s(20.))
                                 .px(px(7.))
                                 .text_size(t.small_size)
@@ -627,7 +721,10 @@ impl MonitorPanel {
                                 }),
                         );
                     }
-                    row.child(actions)
+                    if can_cancel || can_end {
+                        row = row.child(actions);
+                    }
+                    row
                 })
                 .collect()
         })
@@ -655,7 +752,7 @@ impl MonitorPanel {
         if let Some(took) = self.took {
             parts.push(format!("{} ms", took.as_millis()));
         }
-        if self.in_flight {
+        if self.in_flight.is_some() {
             parts.push("refreshing…".into());
         }
         if read_only {
@@ -672,6 +769,12 @@ impl MonitorPanel {
             .text_size(t.small_size)
             .text_color(t.text_faint)
             .child(parts.join(" · "))
+    }
+}
+
+impl HasAside for MonitorPanel {
+    fn aside(&mut self) -> &mut Aside {
+        &mut self.aside
     }
 }
 
@@ -784,5 +887,25 @@ mod tests {
             vec![vec![Value::text("x".repeat(500))].into()],
         );
         assert_eq!(long.widths, [WIDEST]);
+        let t = Table::new(
+            vec![
+                "blocking_pid".into(),
+                "user".into(),
+                "query".into(),
+                "blocking_query".into(),
+            ],
+            vec![
+                vec![
+                    Value::Int(7),
+                    Value::text("app"),
+                    Value::text("SELECT 1"),
+                    Value::text("LOCK TABLE t"),
+                ]
+                .into(),
+            ],
+        );
+        assert_eq!(t.describe(0, View::Locks), "app, “LOCK TABLE t”");
+        assert_eq!(t.describe(0, View::Sessions), "app, “SELECT 1”");
+        assert_eq!(t.describe(5, View::Sessions), "");
     }
 }

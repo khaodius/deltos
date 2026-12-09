@@ -80,17 +80,19 @@ pub fn statement(kind: DriverKind, version: &str, view: View, slow_after: u32) -
              AS seconds, left(query, 500) AS query \
              FROM pg_stat_activity \
              WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' \
-             ORDER BY state = 'active' DESC, state_change NULLS LAST \
+             ORDER BY (state = 'active') IS TRUE DESC, state_change NULLS LAST \
              LIMIT {limit}"
         ),
         (DriverKind::Postgres, View::Locks) => format!(
-            "SELECT b.pid AS blocking_pid, w.pid AS waiting_pid, w.usename AS \"user\", \
+            "SELECT DISTINCT b.pid AS blocking_pid, w.pid AS waiting_pid, \
+             w.usename AS \"user\", \
              w.datname AS \"database\", \
              round(extract(epoch FROM now() - w.query_start)::numeric, 1) AS waiting_s, \
              left(w.query, 300) AS query, left(b.query, 300) AS blocking_query \
              FROM pg_stat_activity w \
              CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS blocker(pid) \
              JOIN pg_stat_activity b ON b.pid = blocker.pid \
+             WHERE w.wait_event_type = 'Lock' \
              ORDER BY waiting_s DESC NULLS LAST \
              LIMIT {limit}"
         ),
@@ -112,6 +114,8 @@ pub fn statement(kind: DriverKind, version: &str, view: View, slow_after: u32) -
              COMMAND AS command, TIME AS seconds, STATE AS state, LEFT(INFO, 500) AS query \
              FROM information_schema.PROCESSLIST \
              WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Daemon' \
+             AND USER NOT IN ('system user', 'event_scheduler') \
+             AND COMMAND NOT LIKE 'Binlog Dump%' \
              ORDER BY COMMAND = 'Sleep', TIME DESC \
              LIMIT {limit}"
         ),
@@ -145,6 +149,7 @@ pub fn statement(kind: DriverKind, version: &str, view: View, slow_after: u32) -
              FROM information_schema.PROCESSLIST \
              WHERE ID <> CONNECTION_ID() \
              AND COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump', 'Binlog Dump GTID') \
+             AND USER NOT IN ('system user', 'event_scheduler') \
              AND TIME >= {slow_after} \
              ORDER BY TIME DESC \
              LIMIT {limit}"
@@ -158,14 +163,18 @@ pub fn statement(kind: DriverKind, version: &str, view: View, slow_after: u32) -
                      {{$sort: {{secs_running: -1}}}}, "
                 ),
             };
+            // `truncateOps` keeps each command small; the new root puts the operation id
+            // first, as every view's first column is the id a stop acts on.
             format!(
                 "db.adminCommand({{aggregate: 1, pipeline: [\
-                 {{$currentOp: {{allUsers: true, idleConnections: false}}}}, \
+                 {{$currentOp: {{allUsers: true, idleConnections: false, truncateOps: true}}}}, \
                  {{$match: {{'command.comment': {{$ne: '{MONGO_TAG}'}}, \
                  type: {{$ne: 'idleSession'}}}}}}, \
                  {only}\
-                 {{$project: {{_id: 0, opid: 1, client: 1, appName: 1, ns: 1, op: 1, \
-                 active: 1, secs_running: 1, waitingForLock: 1, desc: 1, command: 1}}}}, \
+                 {{$replaceRoot: {{newRoot: {{opid: '$opid', secs_running: '$secs_running', \
+                 op: '$op', ns: '$ns', client: '$client', appName: '$appName', \
+                 active: '$active', waitingForLock: '$waitingForLock', desc: '$desc', \
+                 command: '$command'}}}}}}, \
                  {{$limit: {limit}}}], \
                  cursor: {{}}, comment: '{MONGO_TAG}'}})"
             )
@@ -224,7 +233,7 @@ fn is_shard_op(t: &str) -> bool {
     let Some((shard, number)) = t.rsplit_once(':') else {
         return false;
     };
-    !shard.is_empty()
+    shard.chars().any(|c| c.is_ascii_alphabetic())
         && shard
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -266,6 +275,15 @@ mod tests {
         for kind in [DriverKind::Postgres, DriverKind::Mysql, DriverKind::Mongodb] {
             let s = statement(kind, "", View::Slow, 37).unwrap();
             assert!(s.contains("37"), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_mongodb_views_put_the_operation_id_first_and_truncate() {
+        for view in View::ALL {
+            let s = statement(DriverKind::Mongodb, "", view, 5).unwrap();
+            assert!(s.contains("truncateOps: true"));
+            assert!(s.contains("newRoot: {opid: '$opid'"), "{s}");
         }
     }
 
@@ -322,6 +340,15 @@ mod tests {
         );
         assert_eq!(
             stop(DriverKind::Mongodb, Value::Null, Stop::Statement),
+            None
+        );
+        // A client address is not an operation.
+        assert_eq!(
+            stop(
+                DriverKind::Mongodb,
+                Value::text("127.0.0.1:53422"),
+                Stop::Statement
+            ),
             None
         );
         // MongoDB stops operations only, and SQLite has no sessions.

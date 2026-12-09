@@ -3,14 +3,17 @@
 //!
 //! Opening one puts its tabs, query text and panel windows in place of what is open, at
 //! the places they were saved (a panel window on a second monitor goes back to it, or to
-//! the main screen when that monitor is gone), and opens its connections. A table with
-//! staged changes never closes this way: it stays open beside the workspace's tabs.
+//! the main screen when that monitor is gone), and opens its connections. Nothing the
+//! person typed or staged is lost this way: a table with staged changes, and a query tab
+//! with text the workspace does not have, stay open beside the workspace's tabs.
 
 use deltos_dock::{DropTarget, Edge, TreeId, Zone};
-use deltos_settings::{SavedPanel, SavedWorkspace, Settings, WORKSPACE_LIMIT, unique_name};
+use deltos_settings::{
+    PanelKind, SavedPanel, SavedWorkspace, Settings, WORKSPACE_LIMIT, unique_name,
+};
 use gpui::{App, Entity};
 
-use crate::state::{AppState, DEMO_ID};
+use crate::state::{AppState, ConnectState, DEMO_ID};
 use crate::ui::icons::Icon;
 use crate::ui::palette::providers::{Kind, PaletteItem, Sources};
 use crate::ui::workspace::{PanelView, Workspace};
@@ -171,14 +174,18 @@ pub fn open(workspace: &Entity<Workspace>, name: &str, cx: &mut App) {
     workspace.update(cx, |w, cx| {
         w.sync_query_text(cx);
         let mut layout = saved.arrange(&w.layout);
-        // Tables with staged changes stay open, with the workspace's documents.
+        // Tables with staged changes and query tabs with text of their own stay open,
+        // with the workspace's documents.
         let staged: Vec<SavedPanel> = w
             .layout
             .panels
             .iter()
             .filter(|p| !layout.dock.contains(p.id))
-            .filter(|p| match w.view(p.id) {
-                Some(PanelView::Table(t)) => t.read(cx).pending_count(cx) > 0,
+            .filter(|p| match (&p.kind, w.view(p.id)) {
+                (_, Some(PanelView::Table(t))) => t.read(cx).pending_count(cx) > 0,
+                (PanelKind::Query { text, .. }, _) => {
+                    !text.trim().is_empty() && !layout.panels.iter().any(|q| q.kind == p.kind)
+                }
                 _ => false,
             })
             .cloned()
@@ -212,7 +219,9 @@ pub fn open(workspace: &Entity<Workspace>, name: &str, cx: &mut App) {
         wanted.retain(|id| id == DEMO_ID || s.settings.connection(id).is_some());
     }
     for id in &wanted {
-        let open = state.read(cx).session(id).is_some();
+        let s = state.read(cx);
+        let open =
+            s.session(id).is_some() || s.connecting.get(id) == Some(&ConnectState::Connecting);
         if !open {
             state.update(cx, |s, cx| s.connect(id, cx));
         }

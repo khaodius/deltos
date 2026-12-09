@@ -743,7 +743,7 @@ impl Layout {
                 walk(r, &mut panel);
             }
             f.id = WindowId(next);
-            next += 1;
+            next = next.saturating_add(1);
         }
         self.next_window = next;
         self.normalize();

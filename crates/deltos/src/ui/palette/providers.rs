@@ -335,6 +335,7 @@ fn watch_and_monitor(s: &Sources, out: &mut Vec<PaletteItem>) {
     if let Some(PanelView::Query(q)) = front {
         let q = q.read(s.cx);
         let statement = q.statement_at_cursor(s.cx);
+        let detail = statement.clone();
         if !statement.trim().is_empty() {
             let ws = s.workspace.clone();
             let connection = q.connection_id().map(str::to_owned);
@@ -348,7 +349,7 @@ fn watch_and_monitor(s: &Sources, out: &mut Vec<PaletteItem>) {
                         open_watch(&ws, connection.clone(), statement.clone(), window, cx)
                     },
                 )
-                .detail(first_line(&q.statement_at_cursor(s.cx)).unwrap_or_default())
+                .detail(first_line(&detail).unwrap_or_default())
                 .search("live refresh sparkline poll metric"),
             );
         }
@@ -396,7 +397,12 @@ fn open_watch(
         statement: statement.trim().to_owned(),
         interval: 5,
     };
-    ws.update(cx, |w, cx| w.open(kind, true, cx));
+    ws.update(cx, |w, cx| {
+        // Watches keep their statement in the layout only every few seconds; bring it up
+        // to date so an open watch on this statement is found.
+        w.sync_query_text(cx);
+        w.open(kind, true, cx)
+    });
     if empty
         && let Some(PanelView::Watch(v)) = ws
             .read(cx)

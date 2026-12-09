@@ -28,7 +28,8 @@ pub struct SavedWorkspace {
 
 impl SavedWorkspace {
     /// What is open now, under `name`. The main window's place is not part of a
-    /// workspace: it stays where the person has it.
+    /// workspace: it stays where the person has it. Settings is left out: it is where a
+    /// workspace is saved from, not part of the work.
     pub fn capture(
         name: impl Into<String>,
         layout: &SavedLayout,
@@ -37,6 +38,7 @@ impl SavedWorkspace {
     ) -> Self {
         let mut layout = layout.clone();
         layout.main_window = None;
+        layout.panels.retain(|p| p.kind != PanelKind::Settings);
         layout.sanitize();
         let mut out = Self {
             name: name.into(),
@@ -53,12 +55,12 @@ impl SavedWorkspace {
         self.layout.dock.floating.len()
     }
 
-    /// How many tabs it has that are not tool panels.
+    /// How many tables, queries, watches, monitors and graphs it opens.
     pub fn documents(&self) -> usize {
         self.layout
             .panels
             .iter()
-            .filter(|p| p.kind.is_document())
+            .filter(|p| p.kind.is_document() && p.kind != PanelKind::Connections)
             .count()
     }
 
@@ -84,7 +86,7 @@ impl SavedWorkspace {
                 .flatten();
             let id = keep.unwrap_or_else(|| {
                 let id = PanelId(next);
-                next += 1;
+                next = next.saturating_add(1);
                 id
             });
             claimed.push(id);
@@ -249,12 +251,14 @@ mod tests {
             },
             maximized: false,
         });
+        let settings = add(&mut l, PanelKind::Settings);
         let w = SavedWorkspace::capture(
             "  Incident  ",
             &l,
             vec!["prod".into(), "prod".into(), "".into()],
             Some("gone".into()),
         );
+        assert!(w.layout.kind(settings).is_none(), "Settings is not saved");
         (w, bounds)
     }
 
@@ -267,8 +271,8 @@ mod tests {
         assert_eq!(w.layout.main_window, None);
         assert_eq!(w.windows(), 1);
         assert_eq!(w.layout.dock.floating[0].bounds, Some(bounds));
-        // The connection list and four tabs; the objects and inspector are tools.
-        assert_eq!(w.documents(), 5);
+        // Four tabs; the connection list, the objects and the inspector do not count.
+        assert_eq!(w.documents(), 4);
     }
 
     #[test]
