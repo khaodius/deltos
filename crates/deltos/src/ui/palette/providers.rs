@@ -176,6 +176,7 @@ pub type Provider = fn(&Sources, &mut Vec<PaletteItem>);
 /// Every source of items, in the order they list before anything is typed.
 pub const PROVIDERS: &[Provider] = &[
     actions,
+    plugin_panels,
     panels,
     connections,
     objects,
@@ -310,6 +311,38 @@ fn actions(s: &Sources, out: &mut Vec<PaletteItem>) {
         )
         .search("objects search"),
     );
+}
+
+/// A command to open each panel plugin that is on.
+fn plugin_panels(s: &Sources, out: &mut Vec<PaletteItem>) {
+    let Some(plugins) = s.cx.try_global::<crate::plugins::Plugins>() else {
+        return;
+    };
+    let enabled = &s.app_state().settings.plugins;
+    for p in &plugins.installed {
+        let m = &p.manifest;
+        if m.kind != deltos_plugins::manifest::PluginKind::Panel
+            || !crate::plugins::is_on(enabled, m)
+        {
+            continue;
+        }
+        let ws = s.workspace.clone();
+        let id = m.id.clone();
+        out.push(
+            PaletteItem::new(
+                format!("plugin:{}", m.id),
+                Kind::Action,
+                Icon::Function,
+                m.name.clone(),
+                move |_, cx| {
+                    let kind = PanelKind::Plugin { id: id.clone() };
+                    ws.update(cx, |w, cx| w.open(kind, true, cx));
+                },
+            )
+            .detail("Plugin")
+            .search(format!("plugin {}", m.description)),
+        );
+    }
 }
 
 /// The first line of a query, shortened, to tell query tabs apart.

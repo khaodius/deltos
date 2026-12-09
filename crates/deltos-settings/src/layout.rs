@@ -37,6 +37,10 @@ pub enum PanelKind {
     /// between them. Where it looks is kept in [`crate::GraphMemory`], not here, so it
     /// survives the panel being closed.
     Graph,
+    /// A panel a plugin draws, by the plugin's id.
+    Plugin {
+        id: String,
+    },
 }
 
 impl PanelKind {

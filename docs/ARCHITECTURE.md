@@ -14,6 +14,7 @@ Wayland) and Windows. This page describes how the pieces fit together, and why.
 | `deltos-dock` | The panel layout as plain data: split trees for the main window and each torn-off window, with every move as a method. No UI code. |
 | `deltos-settings` | `settings.toml` (with defaults, sanitizing and atomic saves), the saved layout, theme files and the keychain. |
 | `deltos-updater` | Checking, verifying and installing signed releases. |
+| `deltos-plugins` | The plugin sandbox: manifests, the WebAssembly interpreter with its memory and fuel limits, the host calls each plugin is granted, the panel view tree, and the adapter that makes a driver plugin a `Driver`. See [PLUGINS.md](PLUGINS.md). |
 | `deltos` | The app: state, theme, views and the GPUI glue. |
 
 Only `deltos` depends on GPUI. Everything below it can be tested without a window.
@@ -224,6 +225,7 @@ and imports are off. Other screens:
 - `DELTOS_DEMO=popout`: the inspector in its own window.
 - `DELTOS_DEMO=graph`: the graph, opened on the `orders` table's `user_id` column.
 - `DELTOS_DEMO=lint`: a query tab with mistakes underlined and the joins offered after a `JOIN`.
+- `DELTOS_DEMO=plugin`: the first panel plugin in `DELTOS_PLUGINS`, turned on for the session.
 
 The demo starts from the default layout and never writes settings.
 

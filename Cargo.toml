@@ -17,6 +17,7 @@ deltos-data = { path = "crates/deltos-data" }
 deltos-dock = { path = "crates/deltos-dock" }
 deltos-drivers = { path = "crates/deltos-drivers" }
 deltos-graph = { path = "crates/deltos-graph" }
+deltos-plugins = { path = "crates/deltos-plugins" }
 deltos-grid = { path = "crates/deltos-grid" }
 deltos-settings = { path = "crates/deltos-settings" }
 deltos-ssh = { path = "crates/deltos-ssh" }

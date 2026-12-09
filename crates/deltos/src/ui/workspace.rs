@@ -39,6 +39,7 @@ use crate::ui::history::HistoryPanel;
 use crate::ui::icons::Icon;
 use crate::ui::inspector::InspectorPanel;
 use crate::ui::panel_window::PanelWindow;
+use crate::ui::plugin_panel::PluginPanel;
 use crate::ui::query::QueryPanel;
 use crate::ui::settings::SettingsPanel;
 use crate::ui::sidebar::ObjectsPanel;
@@ -67,6 +68,7 @@ pub enum PanelView {
     Settings(Entity<SettingsPanel>),
     Tasks(Entity<TasksPanel>),
     Graph(Entity<GraphPanel>),
+    Plugin(Entity<PluginPanel>),
 }
 
 impl PanelView {
@@ -82,6 +84,7 @@ impl PanelView {
             PanelView::Settings(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Tasks(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Graph(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Plugin(v) => AnyView::from(v.clone()).cached(full),
         }
     }
 
@@ -96,6 +99,7 @@ impl PanelView {
             PanelView::Settings(_) => "Settings".into(),
             PanelView::Tasks(_) => "Tasks".into(),
             PanelView::Graph(_) => "Graph".into(),
+            PanelView::Plugin(v) => v.read(cx).title(),
         }
     }
 
@@ -110,6 +114,7 @@ impl PanelView {
             PanelView::Settings(_) => Icon::Settings,
             PanelView::Tasks(_) => Icon::Activity,
             PanelView::Graph(_) => Icon::Graph,
+            PanelView::Plugin(_) => Icon::Function,
         }
     }
 
@@ -329,6 +334,10 @@ impl Workspace {
             PanelKind::Graph => {
                 let workspace = cx.entity().downgrade();
                 PanelView::Graph(cx.new(|cx| GraphPanel::new(state, workspace, cx)))
+            }
+            PanelKind::Plugin { id } => {
+                let id = id.clone();
+                PanelView::Plugin(cx.new(|cx| PluginPanel::new(state, id, cx)))
             }
         }
     }
@@ -770,7 +779,8 @@ impl Workspace {
     /// Settings, `connections` the connection list, `wide` the 300 column table, `query`
     /// a query tab that runs at once, `popout` the big table with the inspector in its own
     /// window, `graph` the graph on the orders table's `user_id` column, `lint` a query tab
-    /// with mistakes underlined and joins offered; anything else
+    /// with mistakes underlined and joins offered, `plugin` the first panel plugin from
+    /// `DELTOS_PLUGINS`, turned on for the session; anything else
     /// opens the 50 million row table.
     pub fn start_demo(&mut self, screen: &str, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| s.open_demo(cx));
@@ -792,6 +802,24 @@ impl Workspace {
                 connection: Some(connection),
                 text: "SELECT o.id, u.nam FROM orders o JOIN users u ON u.id = o.user_id\nWHERE o.status = NULL;\n\nDELETE FROM orders;\n\nSELECT * FROM orders o JOIN ".into(),
             },
+            "plugin" => {
+                let first = cx.try_global::<crate::plugins::Plugins>().and_then(|p| {
+                    p.installed
+                        .iter()
+                        .find(|i| i.manifest.kind == deltos_plugins::manifest::PluginKind::Panel)
+                        .map(|i| i.manifest.clone())
+                });
+                match first {
+                    Some(m) => {
+                        let grants = m.permissions.grants();
+                        self.state.update(cx, |s, cx| {
+                            s.update_settings(cx, |s| s.plugins.set(&m.id, true, grants))
+                        });
+                        PanelKind::Plugin { id: m.id.clone() }
+                    }
+                    None => PanelKind::Settings,
+                }
+            }
             "wide" => PanelKind::Table {
                 connection,
                 object: object("public", "events_wide", deltos_data::ObjectKind::Table),

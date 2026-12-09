@@ -21,6 +21,7 @@ pub mod panel_window;
 pub mod password;
 pub mod pending;
 pub mod plan_view;
+pub mod plugin_panel;
 pub mod query;
 pub mod references;
 pub mod save_query;

@@ -1,0 +1,28 @@
+[package]
+name = "deltos-plugins"
+description = "WebAssembly plugins for Deltos: panels and database drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+deltos-data.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+wasmi = { version = "2", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+wasmi = { version = "2", features = ["wat"] }
+
+[lints]
+workspace = true

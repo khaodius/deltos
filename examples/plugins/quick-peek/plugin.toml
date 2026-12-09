@@ -1,0 +1,10 @@
+id = "quick-peek"
+name = "Quick peek"
+version = "0.1.0"
+description = "Runs a read-only query on the active connection and shows the first rows."
+api = 1
+kind = "panel"
+entry = "plugin.wasm"
+
+[permissions]
+query = true

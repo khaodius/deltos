@@ -174,6 +174,13 @@ bundled; the grid uses Malgun Gothic where it is installed. You can also pick an
 installed on your system, each previewed in its own face, or load your own colors from
 a [theme file](docs/THEMES.md).
 
+## Plugins
+
+Add panels and database drivers as WebAssembly plugins. Each runs in a sandbox with a cap on
+memory and work, stays off until you turn it on in Settings > Plugins, and reaches only what
+its manifest asks for: read-only queries on the active connection, or TCP to the servers it
+names. See [docs/PLUGINS.md](docs/PLUGINS.md) and the example in `examples/plugins`.
+
 ## Install
 
 **Windows** (PowerShell):

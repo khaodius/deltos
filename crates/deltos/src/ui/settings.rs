@@ -31,14 +31,16 @@ pub enum Section {
     Keybindings,
     About,
     Workspace,
+    Plugins,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Workspace,
         Self::Data,
         Self::Editor,
+        Self::Plugins,
         Self::Updates,
         Self::Keybindings,
         Self::About,
@@ -53,6 +55,7 @@ impl Section {
             Self::Keybindings => "Keyboard",
             Self::About => "About",
             Self::Workspace => "Workspace",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -65,6 +68,7 @@ impl Section {
             Self::Keybindings => Icon::Terminal,
             Self::About => Icon::Logo,
             Self::Workspace => Icon::Columns,
+            Self::Plugins => Icon::Function,
         }
     }
 }
@@ -1823,6 +1827,158 @@ impl SettingsPanel {
         ))
     }
 
+    fn plugins(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        use deltos_plugins::manifest::PluginKind;
+        let Some(plugins) = cx.try_global::<crate::plugins::Plugins>() else {
+            return group("Plugins", t);
+        };
+        let enabled = self.state.read(cx).settings.plugins.clone();
+        let mut g = group("Plugins", t).child(
+            div()
+                .pb(px(10.))
+                .text_size(t.small_size)
+                .text_color(t.text_faint)
+                .child(
+                    "Plugins run in a sandbox and reach only what they list below. \
+                     A plugin stays off until it is turned on here. \
+                     Changes to the folder take effect at the next start.",
+                ),
+        );
+        if let Some(dir) = plugins.dir.clone() {
+            let open = dir.clone();
+            g = g.child(row(
+                "Folder",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(mono(dir.display().to_string(), t))
+                    .child(
+                        button("plugins-folder", "Open", ButtonStyle::Secondary, t).on_click(
+                            move |_, _, cx| {
+                                // A first visit finds no folder yet; making it is harmless.
+                                let _ = std::fs::create_dir_all(&open);
+                                cx.open_with_system(&open);
+                            },
+                        ),
+                    )
+                    .into_any_element(),
+                t,
+            ));
+        }
+        if plugins.installed.is_empty() && plugins.broken.is_empty() {
+            g = g.child(
+                div()
+                    .py(px(14.))
+                    .text_size(t.ui_size)
+                    .text_color(t.text_muted)
+                    .child("No plugins installed."),
+            );
+        }
+        for (ix, p) in plugins.installed.iter().enumerate() {
+            let m = p.manifest.clone();
+            let on = crate::plugins::is_on(&enabled, &m);
+            let kind = match m.kind {
+                PluginKind::Panel => "Panel",
+                PluginKind::Driver => "Driver",
+            };
+            let mut reach = m.permissions.describe();
+            if reach.is_empty() {
+                reach.push("Nothing outside its sandbox".into());
+            }
+            let (id, grants) = (m.id.clone(), m.permissions.grants());
+            let w = cx.entity().downgrade();
+            g = g.child(
+                div()
+                    .py(px(10.))
+                    .flex()
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(t.grid_line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(t.ui_size)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .child(m.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.small_size)
+                                            .text_color(t.text_faint)
+                                            .child(format!("{kind} · {} · {}", m.version, m.id)),
+                                    ),
+                            )
+                            .when(!m.description.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(t.small_size)
+                                        .text_color(t.text_muted)
+                                        .child(m.description.clone()),
+                                )
+                            })
+                            .children(reach.into_iter().map(|r| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(t.small_size)
+                                    .text_color(t.text_faint)
+                                    .child(icon(Icon::Lock).size(px(10.)))
+                                    .child(r)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(switch(("plugin", ix), on, t).on_click(move |_, _, cx| {
+                                let (id, grants) = (id.clone(), grants.clone());
+                                w.update(cx, |this, cx| {
+                                    this.set(cx, |s| s.plugins.set(&id, !on, grants))
+                                })
+                                .ok();
+                            })),
+                    ),
+            );
+        }
+        for b in &plugins.broken {
+            let name = b.dir.file_name().map_or_else(
+                || b.dir.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            g = g.child(
+                div()
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .border_b_1()
+                    .border_color(t.grid_line)
+                    .child(div().text_size(t.ui_size).text_color(t.text).child(name))
+                    .child(
+                        div()
+                            .text_size(t.small_size)
+                            .text_color(t.danger)
+                            .child(format!("Not loaded: {}", b.error)),
+                    ),
+            );
+        }
+        g
+    }
+
     fn about(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let paths = self.state.read(cx).paths.clone();
         let mut g = group("Deltos", t).child(
@@ -2123,6 +2279,7 @@ impl Render for SettingsPanel {
             Section::Keybindings => self.keybindings(&t, window, cx),
             Section::About => self.about(&t, cx),
             Section::Workspace => div().child(self.layouts.clone()),
+            Section::Plugins => self.plugins(&t, cx),
         };
         div().size_full().flex().bg(t.surface).child(nav).child(
             div()

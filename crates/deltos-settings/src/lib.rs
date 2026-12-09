@@ -54,6 +54,37 @@ pub struct Settings {
     pub layout_presets: Vec<LayoutPreset>,
     /// Where the graph view looked last.
     pub graph: GraphMemory,
+    pub plugins: Plugins,
+}
+
+/// Installed plugins are off until enabled here.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Plugins {
+    /// The plugins the person turned on, each with the permissions it asked for at the
+    /// time. A plugin that later asks for more is off until it is turned on again.
+    pub enabled: BTreeMap<String, Vec<String>>,
+}
+
+/// Most plugins the settings remember as on.
+const MAX_ENABLED_PLUGINS: usize = 256;
+
+impl Plugins {
+    /// Whether `id` is on and was granted everything in `asks`.
+    pub fn is_enabled(&self, id: &str, asks: &[String]) -> bool {
+        self.enabled
+            .get(id)
+            .is_some_and(|granted| asks.iter().all(|a| granted.contains(a)))
+    }
+
+    /// Turns `id` on with `asks` granted, or off.
+    pub fn set(&mut self, id: &str, on: bool, asks: Vec<String>) {
+        if on {
+            self.enabled.insert(id.to_owned(), asks);
+        } else {
+            self.enabled.remove(id);
+        }
+    }
 }
 
 /// 2: Obsidian replaced Graphite as the default dark palette.
@@ -74,6 +105,7 @@ impl Default for Settings {
             session: LastSession::default(),
             layout_presets: Vec::new(),
             graph: GraphMemory::default(),
+            plugins: Plugins::default(),
         }
     }
 }
@@ -803,6 +835,9 @@ impl Settings {
         if !a.dark_palette.is_dark() {
             a.dark_palette = d.dark_palette;
         }
+        while self.plugins.enabled.len() > MAX_ENABLED_PLUGINS {
+            self.plugins.enabled.pop_last();
+        }
         a.zebra_color = a.zebra_color.map(|c| c & 0xFF_FFFF);
         a.light_text = a.light_text.map(|c| c & 0xFF_FFFF);
         a.dark_text = a.dark_text.map(|c| c & 0xFF_FFFF);
@@ -965,6 +1000,11 @@ impl Paths {
 
     pub fn themes(&self) -> PathBuf {
         self.config_dir.join("themes")
+    }
+
+    /// Installed plugins, a folder each.
+    pub fn plugins(&self) -> PathBuf {
+        self.config_dir.join("plugins")
     }
 
     pub fn crash_log(&self) -> PathBuf {
