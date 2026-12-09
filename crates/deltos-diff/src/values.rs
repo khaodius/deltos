@@ -19,11 +19,10 @@ pub fn key_cmp(a: &Value, b: &Value, kind: ValueKind) -> Ordering {
     if let (Some(x), Some(y)) = (number(a, kind), number(b, kind)) {
         return x.cmp(&y);
     }
-    // Infinities and NaN have no exact form; as floats, -inf sorts first and NaN last,
-    // as PostgreSQL sorts them.
-    if let (Some(x), Some(y)) = (float(a, kind), float(b, kind))
-        && (!x.is_finite() || !y.is_finite())
-    {
+    // Infinities, NaN and exponent forms (`1e+20`, as PostgreSQL prints large floats)
+    // have no exact form here; as floats, -inf sorts first and NaN last, as PostgreSQL
+    // sorts them.
+    if let (Some(x), Some(y)) = (float(a, kind), float(b, kind)) {
         return x.total_cmp(&y);
     }
     match (a, b) {
@@ -178,13 +177,42 @@ fn parse_decimal(text: &str) -> Option<Decimal> {
         b'+' => (false, &text[1..]),
         _ => (false, text),
     };
-    let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    // An exponent, as in `1.5e+20`, moves the point; one too large to write out is no
+    // exact number.
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => {
+            let exponent: i32 = rest[at + 1..].parse().ok()?;
+            if exponent.unsigned_abs() > 400 {
+                return None;
+            }
+            (&rest[..at], exponent)
+        }
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if int.is_empty() && frac.is_empty() {
         return None;
     }
     if !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let (int, frac) = if exponent == 0 {
+        (int.to_owned(), frac.to_owned())
+    } else {
+        let digits = format!("{int}{frac}");
+        // Where the point goes, counted in digits from the left; may fall outside.
+        let point = int.len() as i64 + i64::from(exponent);
+        if point <= 0 {
+            let zeros = "0".repeat(point.unsigned_abs() as usize);
+            (String::new(), format!("{zeros}{digits}"))
+        } else if point as usize >= digits.len() {
+            let zeros = "0".repeat(point as usize - digits.len());
+            (format!("{digits}{zeros}"), String::new())
+        } else {
+            let (a, b) = digits.split_at(point as usize);
+            (a.to_owned(), b.to_owned())
+        }
+    };
     Some(Decimal {
         negative,
         int: int.trim_start_matches('0').to_owned(),
@@ -214,6 +242,19 @@ mod tests {
     }
 
     #[test]
+    fn exponent_forms_are_exact() {
+        let n = ValueKind::Decimal;
+        assert!(same_value(&t("1.5e+3"), &Value::Int(1500), n));
+        assert!(same_value(&t("25E-3"), &t("0.025"), n));
+        assert_eq!(key_cmp(&t("1e+20"), &Value::Int(5), n), Ordering::Greater);
+        assert_eq!(key_cmp(&t("-1e-20"), &Value::Int(0), n), Ordering::Less);
+        assert_eq!(
+            key_cmp(&t("100000000000000000001"), &t("1e+20"), n),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
     fn infinities_and_nan_sort_at_the_ends() {
         let f = ValueKind::Float;
         let sorted = [
@@ -221,6 +262,7 @@ mod tests {
             Value::Int(-5),
             Value::Float(2.5),
             t("1e300"),
+            t("1.5e+301"),
             Value::Float(f64::INFINITY),
             t("NaN"),
         ];

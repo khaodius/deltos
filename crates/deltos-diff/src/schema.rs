@@ -10,12 +10,12 @@
 //!
 //! The script runs in phases, so each statement finds what it needs:
 //!
-//! 1. foreign keys that go away (PostgreSQL and MySQL), so no column or table is still
-//!    referenced when it is dropped;
+//! 1. foreign keys that go away (PostgreSQL and MySQL), those of tables about to be
+//!    dropped included, so no column or table is still referenced when it is dropped;
 //! 2. new tables, a table before the tables whose keys refer to it;
 //! 3. changes to existing tables;
-//! 4. foreign keys that existing tables gain, once every column and index they need is
-//!    in place, and keys between new tables that refer to each other in a cycle;
+//! 4. foreign keys that tables gain, new tables' included (PostgreSQL and MySQL), once
+//!    every column and index they need is in place; and new SQLite tables' triggers;
 //! 5. views, then tables only in the target, a table after the tables that refer to it,
 //!    when [`CompareOptions::drop_missing`] asks for it.
 //!
@@ -345,10 +345,12 @@ impl Ctx<'_> {
         }
         // Defaults and types that name the source schema name the target's instead:
         // `nextval('src.items_id_seq')` becomes `nextval('tgt.items_id_seq')`.
-        if let (Some(from), Some(to)) = (
-            schema_of(&self.source.namespace),
-            schema_of(&self.target.namespace),
-        ) && from != to
+        if flavor == Flavor::Postgres
+            && let (Some(from), Some(to)) = (
+                schema_of(&self.source.namespace),
+                schema_of(&self.target.namespace),
+            )
+            && from != to
         {
             for c in &mut def.columns {
                 c.type_name = requalify(&c.type_name, from, to, true);
@@ -390,10 +392,17 @@ impl Ctx<'_> {
             && !c.generated
             && !c.type_name.to_ascii_lowercase().ends_with("serial")
         {
-            notes.push(format!(
-                "{table}.{} is added as NOT NULL without a default; adding it fails if {table} has rows.",
-                c.name
-            ));
+            notes.push(if self.flavor == Some(Flavor::Mysql) {
+                format!(
+                    "{table}.{} is added as NOT NULL without a default; rows already in {table} get its type's implicit default.",
+                    c.name
+                )
+            } else {
+                format!(
+                    "{table}.{} is added as NOT NULL without a default; adding it fails if {table} has rows.",
+                    c.name
+                )
+            });
         }
     }
 
@@ -440,11 +449,22 @@ impl Ctx<'_> {
                         } else {
                             None
                         };
+                        let mut reported = extras.is_some();
                         if !same && (c.generated || w.generated) {
                             // The planner would write a plain column over the expression.
                             same = true;
+                            reported = true;
                             out.notes.push(format!(
                                 "{}.{} is a generated column; change it by hand.",
+                                t.object.name, c.name
+                            ));
+                        }
+                        if !same
+                            && flavor == Flavor::Postgres
+                            && w.default.as_deref().is_some_and(|d| d.contains("nextval("))
+                        {
+                            out.notes.push(format!(
+                                "{}.{} takes its default from a sequence, which must exist in the target first; sequences are not scripted.",
                                 t.object.name, c.name
                             ));
                         }
@@ -452,7 +472,7 @@ impl Ctx<'_> {
                         // The name as the target has it: a case change alone is no change.
                         def.name = c.name.clone();
                         def.primary_key = c.primary_key;
-                        if !same || extras.is_some() {
+                        if !same || reported {
                             out.details.push(Detail {
                                 change: Change::Changed,
                                 part: Part::Column,
@@ -597,7 +617,9 @@ impl Ctx<'_> {
             }
         }
         // SQLite indexes made by a statement of their own are made by it again, so a
-        // `WHERE`, an expression or a collation comes along. That runs after the plan.
+        // `WHERE`, an expression or a collation comes along, and an index with an access
+        // method of its own (`gin`, `FULLTEXT`, `text`) is written with it. Those run
+        // after the plan.
         let mut replayed = Vec::new();
         for (w, wanted_method) in new_indexes {
             let mut def = IndexDef {
@@ -624,13 +646,11 @@ impl Ctx<'_> {
                 before: None,
                 after: Some(describe_index(&def)),
             });
-            if let Some(m) = wanted_method
-                .filter(|m| flavor == Flavor::Postgres && !m.eq_ignore_ascii_case("btree"))
-            {
-                out.notes.push(format!(
-                    "Index {} uses {m} in the source and is written here as a plain index; adjust it before running.",
-                    def.name
-                ));
+            if let Some(statement) = self.flavor.and_then(|f| {
+                method_index(f, &current, &def, wanted_method.as_deref(), &mut out.notes)
+            }) {
+                replayed.push(statement);
+                continue;
             }
             match w.sql.as_deref().filter(|_| replay) {
                 Some(sql) => replayed.push(sql.trim().trim_end_matches(';').to_owned()),
@@ -779,17 +799,18 @@ impl Ctx<'_> {
             return;
         };
         let defs: Vec<TableDef> = tables.iter().map(|(s, _)| self.wanted(flavor, s)).collect();
-        let (order, cyclic) = creation_order(self.names, &self.target.namespace, &defs);
-        let mut done = vec![false; defs.len()];
+        let (order, _) = creation_order(self.names, &self.target.namespace, &defs);
+        // PostgreSQL and MySQL check a key's target when the key is made, and the target
+        // may be a new table, or a column or index an existing table only gains in the
+        // alter phase; so every key of a new table is added once all of that is done.
+        // SQLite checks keys when rows change, so its keys stay in the table.
+        let keys_later = matches!(flavor, Flavor::Postgres | Flavor::Mysql);
         for i in order {
-            done[i] = true;
             let (s, out) = &mut tables[i];
             let mut def = defs[i].clone();
             if matches!(flavor, Flavor::Sqlite { .. })
                 && let Some(replay) = sqlite_replay(&def, s.info.definition.as_deref())
             {
-                // SQLite checks keys when rows change, not when tables are made, so the
-                // table's own statement runs as it is, keys and all.
                 out.statements.extend(replay.create.iter().cloned());
                 out.statements.extend(replay.triggers.iter().cloned());
                 phases.create.extend(replay.create);
@@ -814,21 +835,24 @@ impl Ctx<'_> {
             if let Some(note) = not_carried(flavor, &def.name, s) {
                 out.notes.push(note);
             }
-            let mut late = Vec::new();
-            if cyclic.contains(&i) {
-                // Keys to new tables not made yet are added once every table exists.
-                def.foreign_keys.retain(|k| {
-                    let pending = defs.iter().enumerate().any(|(j, d)| {
-                        !done[j]
-                            && k.target.namespace == self.target.namespace
-                            && self.names.same_name(&d.name, &k.target.name)
-                    });
-                    if pending {
-                        late.push(k.clone());
+            // Indexes with an access method of their own are written after the table.
+            let mut with_method = Vec::new();
+            let mut plain = Vec::new();
+            for (j, index) in def.indexes.iter().enumerate() {
+                let m = s.info.indexes.get(j).and_then(|x| x.method.as_deref());
+                match method_index(flavor, &def, index, m, &mut out.notes) {
+                    Some(statement) if !index.primary && !is_mongo_id(flavor, index) => {
+                        with_method.push(statement)
                     }
-                    !pending
-                });
+                    _ => plain.push(index.clone()),
+                }
             }
+            def.indexes = plain;
+            let late = if keys_later {
+                std::mem::take(&mut def.foreign_keys)
+            } else {
+                Vec::new()
+            };
             let created = if flavor == Flavor::Mongo {
                 mongo_create(&def)
             } else {
@@ -837,7 +861,9 @@ impl Ctx<'_> {
             match created {
                 Ok(plan) => {
                     out.statements.extend(plan.statements.iter().cloned());
+                    out.statements.extend(with_method.iter().cloned());
                     phases.create.extend(plan.statements);
+                    phases.create.extend(with_method);
                     out.notes.extend(plan.notes);
                 }
                 Err(e) => {
@@ -900,7 +926,11 @@ impl Ctx<'_> {
             outs[i].statements.push(statement.clone());
             phases.drop.push(statement);
         };
-        for i in (0..removed.len()).filter(|&i| is_view(removed[i].object.kind)) {
+        let mut views: Vec<usize> = (0..removed.len())
+            .filter(|&i| is_view(removed[i].object.kind))
+            .collect();
+        views.sort_by(|&a, &b| removed[a].object.name.cmp(&removed[b].object.name));
+        for i in views {
             drop(i, &mut outs, phases);
         }
         let tables: Vec<usize> = (0..removed.len())
@@ -910,30 +940,40 @@ impl Ctx<'_> {
             .iter()
             .map(|&i| TableDef::from_info(flavor, &removed[i].object, &removed[i].info))
             .collect();
-        let (order, cyclic) = creation_order(self.names, &self.target.namespace, &defs);
+        let (order, _) = creation_order(self.names, &self.target.namespace, &defs);
         if flavor.named_foreign_keys() {
-            // Tables that refer to each other in a cycle lose those keys first.
-            for &c in &cyclic {
-                let def = &defs[c];
-                let mut draft = Draft::of(def);
-                draft.foreign_keys.retain(|k| {
-                    k.def.target.namespace != self.target.namespace
-                        || !cyclic.iter().any(|&o| {
-                            o != c && self.names.same_name(&defs[o].name, &k.def.target.name)
-                        })
-                });
+            // Their keys go first, with the other keys that go away, so no drop and no
+            // change to a kept table waits on a key of a table about to go.
+            for (k, def) in defs.iter().enumerate() {
+                if def.foreign_keys.is_empty() {
+                    continue;
+                }
+                let draft = Draft {
+                    foreign_keys: Vec::new(),
+                    ..Draft::of(def)
+                };
                 match ddl::plan(flavor, def, &draft) {
                     Ok(plan) => {
-                        outs[tables[c]]
+                        outs[tables[k]]
                             .statements
                             .extend(plan.statements.iter().cloned());
-                        phases.drop.extend(plan.statements);
+                        phases.drop_keys.extend(plan.statements);
                     }
-                    Err(e) => outs[tables[c]]
+                    Err(e) => outs[tables[k]]
                         .notes
                         .push(format!("{}: keys not scripted. {e}", def.name)),
                 }
             }
+        }
+        let views = removed.iter().filter(|t| is_view(t.object.kind)).count();
+        if views > 1
+            && flavor == Flavor::Postgres
+            && let Some(first) = removed.iter().position(|t| is_view(t.object.kind))
+        {
+            outs[first].notes.push(
+                "Views are dropped in name order. If one reads another, run their drops in the order they depend on."
+                    .into(),
+            );
         }
         for &k in order.iter().rev() {
             drop(tables[k], &mut outs, phases);
@@ -991,6 +1031,73 @@ fn sqlite_replay(def: &TableDef, definition: Option<&str>) -> Option<Replay> {
     (!replay.create.is_empty()).then_some(replay)
 }
 
+/// The statement for an index whose access method the planner does not write: a
+/// PostgreSQL `USING gin`, a MySQL `FULLTEXT` or `HASH`, a MongoDB `text` or `2dsphere`
+/// key. `None` for a plain index, which the planner writes.
+fn method_index(
+    flavor: Flavor,
+    table: &TableDef,
+    index: &IndexDef,
+    method: Option<&str>,
+    notes: &mut Vec<String>,
+) -> Option<String> {
+    let method = method.map(str::trim).filter(|m| !m.is_empty())?;
+    if method.eq_ignore_ascii_case("btree") || matches!(flavor, Flavor::Sqlite { .. }) {
+        return None;
+    }
+    if flavor == Flavor::Mongo && method.parse::<f64>().is_ok() {
+        return None;
+    }
+    if !method
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        notes.push(format!(
+            "Index {} uses the method {method}, which is not scripted; it is written as a plain index.",
+            index.name
+        ));
+        return None;
+    }
+    let d = flavor.dialect();
+    let columns = index
+        .columns
+        .iter()
+        .map(|c| d.quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    let name = d.quote_ident(&index.name);
+    let on = d.qualified(&table.qualifier, &table.name);
+    match flavor {
+        Flavor::Postgres => Some(format!(
+            "CREATE {unique}INDEX {name} ON {on} USING {} ({columns})",
+            method.to_ascii_lowercase()
+        )),
+        Flavor::Mysql => Some(match method.to_ascii_uppercase().as_str() {
+            kind @ ("FULLTEXT" | "SPATIAL") => {
+                format!("CREATE {kind} INDEX {name} ON {on} ({columns})")
+            }
+            other => format!("CREATE {unique}INDEX {name} ON {on} ({columns}) USING {other}"),
+        }),
+        Flavor::Mongo => {
+            let json = |t: &str| serde_json::to_string(t).ok();
+            let key = index
+                .columns
+                .iter()
+                .map(|c| Some(format!("{}: {}", json(c)?, json(method)?)))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ");
+            let unique = if index.unique { ", unique: true" } else { "" };
+            Some(format!(
+                "db.runCommand({{createIndexes: {}, indexes: [{{key: {{{key}}}, name: {}{unique}}}]}})",
+                json(&table.name)?,
+                json(&index.name)?
+            ))
+        }
+        Flavor::Sqlite { .. } => None,
+    }
+}
+
 /// What `CREATE TABLE` from columns, keys and indexes leaves out of a new table that its
 /// definition has.
 fn not_carried(flavor: Flavor, name: &str, s: &SnapshotObject) -> Option<String> {
@@ -1006,7 +1113,7 @@ fn not_carried(flavor: Flavor, name: &str, s: &SnapshotObject) -> Option<String>
         missing.push("table options such as the engine and character set");
     }
     if flavor == Flavor::Postgres {
-        missing.push("identity columns, collations and triggers");
+        missing.push("identity and generated columns, collations and triggers");
     }
     (!missing.is_empty()).then(|| {
         format!(
@@ -1161,10 +1268,11 @@ fn same_column(
             .filter(|d| !d.is_empty())
     };
     let comment = |c: &ColumnDef| c.comment.clone().filter(|c| !c.is_empty());
+    let sequence_schema = schemas.1.filter(|_| flavor == Flavor::Postgres);
     ty(a) == ty(b)
         && a.nullable == b.nullable
         // Both sides name the target schema by now: see [`Ctx::wanted`].
-        && default(a, schemas.1) == default(b, schemas.1)
+        && default(a, sequence_schema) == default(b, sequence_schema)
         && (!flavor.comments() || comment(a) == comment(b))
 }
 
@@ -1194,23 +1302,43 @@ fn mysql_extras(a: &ColumnDef, b: &ColumnDef) -> Option<String> {
 fn unqualify(default: &str, schema: Option<&str>) -> String {
     match schema {
         Some(s) if !s.is_empty() => default
-            .replace(&format!("'{s}."), "'")
-            .replace(&format!("'\"{s}\"."), "'"),
+            .replace(&format!("nextval('{s}."), "nextval('")
+            .replace(&format!("nextval('{}.", quote(s)), "nextval('"),
         _ => default.to_owned(),
     }
 }
 
-/// `text` with every name in the schema `from` moved to `to`: inside string literals
-/// (`'from.seq'`, `'"from".seq'`), after a cast (`::from.t`), quoted (`"from".t`), and,
-/// for a type, unquoted at the start.
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// PostgreSQL: `text` with the names it gives in the schema `from` moved to `to`. In a
+/// default, only a sequence (`nextval('from.seq')`) and a cast (`::from.t`) are names;
+/// any other text is data and stays. A type is a name when it starts with the schema.
 fn requalify(text: &str, from: &str, to: &str, is_type: bool) -> String {
-    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let mut out = text
-        .replace(&format!("'{from}."), &format!("'{to}."))
-        .replace(&format!("::{from}."), &format!("::{to}."))
-        .replace(&format!("{}.", quoted(from)), &format!("{}.", quoted(to)));
-    if is_type && let Some(rest) = out.trim_start().strip_prefix(&format!("{from}.")) {
-        out = format!("{to}.{rest}");
+    if is_type {
+        let trimmed = text.trim_start();
+        for (a, b) in [
+            (format!("{from}."), format!("{to}.")),
+            (format!("{}.", quote(from)), format!("{}.", quote(to))),
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(&a) {
+                return format!("{b}{rest}");
+            }
+        }
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for (a, b) in [
+        (format!("nextval('{from}."), format!("nextval('{to}.")),
+        (
+            format!("nextval('{}.", quote(from)),
+            format!("nextval('{}.", quote(to)),
+        ),
+        (format!("::{from}."), format!("::{to}.")),
+        (format!("::{}.", quote(from)), format!("::{}.", quote(to))),
+    ] {
+        out = out.replace(&a, &b);
     }
     out
 }

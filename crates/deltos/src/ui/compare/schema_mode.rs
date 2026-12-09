@@ -59,11 +59,8 @@ impl Default for SchemaRun {
 }
 
 impl SchemaRun {
-    pub fn clear(&mut self) {
-        if let Some(cancel) = self.running.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        // The run's own completion finishes its task, as cancelled.
+    pub fn clear(&mut self, cx: &mut App) {
+        self.stop(cx);
         *self = Self {
             drop_missing: self.drop_missing,
             only_differences: self.only_differences,

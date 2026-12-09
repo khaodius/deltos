@@ -162,7 +162,7 @@ impl ComparePanel {
 
     /// The sides changed: earlier results no longer say anything about them.
     fn cleared(&mut self, cx: &mut Context<Self>) {
-        self.schema.clear();
+        self.schema.clear(cx);
         self.data.clear(cx);
         cx.notify();
     }
@@ -710,5 +710,12 @@ impl Render for ComparePanel {
             .track_focus(&self.focus)
             .child(header)
             .child(body)
+    }
+}
+
+impl Drop for ComparePanel {
+    /// A backstop for the release hook: the script holds row data.
+    fn drop(&mut self) {
+        self.data.remove_script();
     }
 }

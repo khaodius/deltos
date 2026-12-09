@@ -563,8 +563,15 @@ fn dropped_tables_go_after_the_tables_that_refer_to_them() {
         &target.snapshot,
         CompareOptions { drop_missing: true },
     );
-    assert!(position(&diff, "DROP VIEW") < position(&diff, "\"b_orders\""));
-    assert!(position(&diff, "\"b_orders\"") < position(&diff, "\"a_users\""));
+    let drop_key = position(&diff, "DROP CONSTRAINT \"b_orders_user_id_fkey\"");
+    let view = position(&diff, "DROP VIEW");
+    let orders = position(&diff, "DROP TABLE \"public\".\"b_orders\"");
+    let users = position(&diff, "DROP TABLE \"public\".\"a_users\"");
+    assert!(
+        drop_key < view && view < orders && orders < users,
+        "{:#?}",
+        diff.statements
+    );
 }
 
 #[test]
@@ -697,7 +704,15 @@ fn index_methods_and_partial_sqlite_indexes_differ() {
     };
     let diff = run(&pg("gin"), &pg("btree"));
     assert!(!diff.is_same());
-    assert!(diff.objects[0].notes.iter().any(|n| n.contains("gin")));
+    assert!(
+        diff.statements
+            .iter()
+            .any(|s| s.ends_with("USING gin (\"tags\")")),
+        "{:#?}",
+        diff.statements
+    );
+    // Once applied, the two compare the same.
+    assert!(run(&pg("gin"), &pg("gin")).is_same());
 
     let side = || Side::new(DriverKind::Sqlite, vec!["main".into()]);
     let with = |sql: &str| {
@@ -780,4 +795,85 @@ fn mysql_collation_changes_are_reported() {
             .iter()
             .any(|n| n.contains("collation"))
     );
+}
+
+#[test]
+fn keys_of_new_tables_wait_for_columns_existing_tables_gain() {
+    let source = Side::pg("public")
+        .table(
+            "a",
+            vec![id(), col("code", "text")],
+            vec![],
+            vec![ForeignKey {
+                target_columns: vec!["code".into()],
+                ..fk("a_code_fkey", "code", &ns("public"), "b")
+            }],
+        )
+        .table(
+            "b",
+            vec![id(), col("code", "text")],
+            vec![index("b_code_key", &["code"], true)],
+            vec![],
+        );
+    let target = Side::pg("public").table("b", vec![id()], vec![], vec![]);
+    let diff = run(&source, &target);
+    let create = position(&diff, "CREATE TABLE \"public\".\"a\"");
+    assert!(!diff.statements[create].contains("REFERENCES"));
+    let key = position(&diff, "a_code_fkey");
+    assert!(
+        key > position(&diff, "b_code_key"),
+        "{:#?}",
+        diff.statements
+    );
+}
+
+#[test]
+fn plain_text_defaults_keep_the_schema_name() {
+    let source = Side::pg("app").table(
+        "t",
+        vec![
+            id(),
+            Column {
+                default: Some("'app.example.com'::text".into()),
+                ..col("host", "text")
+            },
+        ],
+        vec![],
+        vec![],
+    );
+    let diff = run(&source, &Side::pg("prod"));
+    assert!(
+        diff.script("app", "prod").contains("'app.example.com'"),
+        "{:#?}",
+        diff.statements
+    );
+}
+
+#[test]
+fn mysql_fulltext_and_mongo_text_indexes_keep_their_kind() {
+    let mysql = |method: Option<&str>| {
+        let mut side = Side::new(DriverKind::Mysql, vec!["app".into()]);
+        if let Some(m) = method {
+            side = side.table(
+                "t",
+                vec![id(), col("body", "text")],
+                vec![Index {
+                    method: Some(m.into()),
+                    ..index("t_body", &["body"], false)
+                }],
+                vec![],
+            );
+        }
+        side
+    };
+    let diff = run(&mysql(Some("FULLTEXT")), &mysql(None));
+    assert!(
+        diff.statements
+            .iter()
+            .any(|s| s.starts_with("CREATE FULLTEXT INDEX `t_body`")),
+        "{:#?}",
+        diff.statements
+    );
+    assert!(run(&mysql(Some("FULLTEXT")), &mysql(Some("FULLTEXT"))).is_same());
+    assert!(run(&mysql(Some("BTREE")), &mysql(Some("BTREE"))).is_same());
 }

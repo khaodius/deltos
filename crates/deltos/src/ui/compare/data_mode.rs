@@ -107,6 +107,17 @@ fn script_path(kind: DriverKind) -> PathBuf {
     std::env::temp_dir().join(format!("deltos-sync-{:016x}.{ext}", hasher.finish()))
 }
 
+/// Files removed when it goes out of scope.
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Creates a file only this user can read, failing if anything is already there.
 fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -723,10 +734,14 @@ async fn compare_tables(
         ),
     };
     let io = |e: std::io::Error| Error::Other(format!("Could not write the sync script: {e}"));
-    let file = create_private(&path).map_err(io)?;
     // Inserts and updates wait in a file of their own until every delete is written.
     let later_path = path.with_extension("later");
+    // Removes both files on every way out but success, which keeps the script.
+    let mut guard = TempFiles(Vec::new());
+    let file = create_private(&path).map_err(io)?;
+    guard.0.push(path.clone());
     let later = create_private(&later_path).map_err(io)?;
+    guard.0.push(later_path);
     let mut writer = SyncWriter::new(
         target.kind,
         table,
@@ -776,14 +791,9 @@ async fn compare_tables(
         out.flush().map_err(io)?;
         Ok(summary)
     });
-    let _ = std::fs::remove_file(&later_path);
-    if joined.is_err() {
-        // Stopped or failed, perhaps after the panel let go of the file: nothing else
-        // removes it then.
-        let _ = std::fs::remove_file(&path);
-    }
     let summary = joined?;
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    guard.0.retain(|p| p != &path);
     Ok((summary, key, statements, bytes))
 }
 
