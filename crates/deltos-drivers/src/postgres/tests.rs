@@ -636,3 +636,58 @@ async fn filter_operators_keep_the_right_rows() {
     ];
     assert_eq!(ids(any, true).await, int(&[1, 6]));
 }
+
+/// The monitor's views run, and a long statement shows as long running and stops.
+#[tokio::test]
+async fn monitor_sees_and_stops_a_long_statement() {
+    use crate::monitor::{self, Stop, View};
+    let (Some(conn), Some(other)) = (connect().await, connect().await) else {
+        return;
+    };
+    let version = conn.server_version();
+    let sleeper = tokio::spawn(async move {
+        let started = Instant::now();
+        let result = other
+            .execute(
+                "SELECT pg_sleep(30) AS deltos_monitor_test",
+                &ExecuteOptions::default(),
+            )
+            .await;
+        let result = match result {
+            Ok(mut s) => match s.batches.next().await {
+                Some(Err(e)) => Err(e),
+                _ => Ok(()),
+            },
+            Err(e) => Err(e),
+        };
+        (result, started.elapsed())
+    });
+    for view in View::ALL {
+        let sql = monitor::statement(DriverKind::Postgres, &version, view, 1).unwrap();
+        let stream = run(conn.as_ref(), &sql).await;
+        assert!(!stream.columns.is_empty(), "{view:?}");
+    }
+    // Long running after a second.
+    let slow = monitor::statement(DriverKind::Postgres, &version, View::Slow, 1).unwrap();
+    let mut pid = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rows = rows_of(conn.as_ref(), &slow).await;
+        pid = rows
+            .iter()
+            .find(|r| {
+                r.last()
+                    .is_some_and(|q| q.to_string().contains("deltos_monitor_test"))
+            })
+            .map(|r| r[0].clone());
+        if pid.is_some() {
+            break;
+        }
+    }
+    let pid = pid.expect("the sleep is listed as long running");
+    let stop = monitor::stop_statement(DriverKind::Postgres, &pid, Stop::Statement).unwrap();
+    rows_of(conn.as_ref(), &stop).await;
+    let (result, took) = sleeper.await.unwrap();
+    assert!(result.is_err(), "the statement was cancelled");
+    assert!(took < Duration::from_secs(20));
+}

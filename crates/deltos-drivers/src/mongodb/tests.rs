@@ -686,3 +686,35 @@ async fn manages_indexes_and_collections() {
         .await;
     fx.cleanup().await;
 }
+
+/// The monitor's views run, list operations by id first, and leave themselves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn monitor_views_run() {
+    use crate::monitor::{self, Stop, View};
+    let Some(fx) = Fixture::new("monitor").await else {
+        return;
+    };
+    let version = fx.conn.server_version();
+    for view in View::ALL {
+        let sql = monitor::statement(DriverKind::Mongodb, &version, view, 0).unwrap();
+        let (names, rows, _) = fx.run(&sql).await;
+        for row in &rows {
+            assert!(
+                !row.iter().any(|v| v.to_string().contains("deltos-monitor")),
+                "{view:?} lists itself"
+            );
+        }
+        if !rows.is_empty() {
+            assert_eq!(names[0], "opid", "{view:?}");
+        }
+    }
+    // Stopping an operation that is gone is not an error.
+    let stop = monitor::stop_statement(
+        DriverKind::Mongodb,
+        &Value::Int(2_000_000_000),
+        Stop::Statement,
+    )
+    .unwrap();
+    fx.run(&stop).await;
+    fx.cleanup().await;
+}

@@ -716,6 +716,39 @@ impl Layout {
         self.normalize();
     }
 
+    /// The id the next panel window gets.
+    pub fn next_window_id(&self) -> WindowId {
+        WindowId(self.next_window)
+    }
+
+    /// Gives every panel the id `panel` maps it to, and every panel window a new id from
+    /// `first_window` up, in order. For putting a saved layout in place of another
+    /// without its ids meeting the ones in use. `panel` must map distinct ids to
+    /// distinct ids; a panel mapped onto one already seen is dropped.
+    pub fn renumber(&mut self, mut panel: impl FnMut(PanelId) -> PanelId, first_window: WindowId) {
+        fn walk(node: &mut Node, panel: &mut impl FnMut(PanelId) -> PanelId) {
+            match node {
+                Node::Stack(s) => s.panels.iter_mut().for_each(|p| *p = panel(*p)),
+                Node::Split { children, .. } => {
+                    children.iter_mut().for_each(|c| walk(&mut c.node, panel))
+                }
+            }
+        }
+        if let Some(r) = &mut self.main.root {
+            walk(r, &mut panel);
+        }
+        let mut next = first_window.0;
+        for f in &mut self.floating {
+            if let Some(r) = &mut f.tree.root {
+                walk(r, &mut panel);
+            }
+            f.id = WindowId(next);
+            next += 1;
+        }
+        self.next_window = next;
+        self.normalize();
+    }
+
     /// Repairs a layout read from a file: see the crate docs for what normal means.
     pub fn normalize(&mut self) {
         let mut seen = Vec::new();
@@ -1090,6 +1123,32 @@ mod tests {
         l.merge_window(w, center(2)).unwrap();
         assert_eq!(l.stack_of(p(4)).unwrap().active_panel(), Some(p(4)));
         l.validate().unwrap();
+    }
+
+    #[test]
+    fn renumbering_moves_every_id_out_of_the_way() {
+        let mut l = sample();
+        let bounds = Rect {
+            x: 2400.0,
+            y: 80.0,
+            w: 700.0,
+            h: 500.0,
+        };
+        let w = l.detach(p(3), Some(bounds)).unwrap();
+        let before = l.panels();
+        l.renumber(|id| PanelId(id.0 + 100), WindowId(40));
+        l.validate().unwrap();
+        let after: Vec<PanelId> = before.iter().map(|id| PanelId(id.0 + 100)).collect();
+        assert_eq!(l.panels(), after);
+        assert!(l.window(w).is_none());
+        let moved = l.window(WindowId(40)).unwrap();
+        assert_eq!(moved.bounds, Some(bounds));
+        assert_eq!(moved.tree.panels(), [p(103)]);
+        assert_eq!(l.next_window_id(), WindowId(41));
+        // Two ids mapped onto one keep the first.
+        l.renumber(|_| p(1), WindowId(50));
+        l.validate().unwrap();
+        assert_eq!(l.panels(), [p(1)]);
     }
 
     #[test]

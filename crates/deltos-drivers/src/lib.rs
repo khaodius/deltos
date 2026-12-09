@@ -58,6 +58,7 @@ use deltos_data::{Driver, DriverKind};
 
 pub mod classify;
 pub mod ddl;
+pub mod monitor;
 mod runtime;
 pub mod sql;
 mod tunnel;
