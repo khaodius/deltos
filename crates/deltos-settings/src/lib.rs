@@ -55,6 +55,31 @@ pub struct Settings {
     /// Where the graph view looked last.
     pub graph: GraphMemory,
     pub plugins: Plugins,
+    pub assist: Assist,
+}
+
+/// Writing queries from questions in plain language. Off until turned on; the model is
+/// the person's own, local or hosted. The API key lives in the keychain, not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Assist {
+    pub enabled: bool,
+    /// An OpenAI-style chat API base, such as Ollama's `http://localhost:11434/v1`.
+    pub endpoint: String,
+    pub model: String,
+    /// Most tables described to the model for one question.
+    pub max_tables: u32,
+}
+
+impl Default for Assist {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "http://localhost:11434/v1".into(),
+            model: String::new(),
+            max_tables: 25,
+        }
+    }
 }
 
 /// Installed plugins are off until enabled here.
@@ -106,6 +131,7 @@ impl Default for Settings {
             layout_presets: Vec::new(),
             graph: GraphMemory::default(),
             plugins: Plugins::default(),
+            assist: Assist::default(),
         }
     }
 }
@@ -834,6 +860,12 @@ impl Settings {
         }
         if !a.dark_palette.is_dark() {
             a.dark_palette = d.dark_palette;
+        }
+        self.assist.max_tables = self.assist.max_tables.clamp(1, 100);
+        for s in [&mut self.assist.endpoint, &mut self.assist.model] {
+            if s.len() > 2048 {
+                *s = String::new();
+            }
         }
         while self.plugins.enabled.len() > MAX_ENABLED_PLUGINS {
             self.plugins.enabled.pop_last();

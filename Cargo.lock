@@ -1677,6 +1677,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "base64 0.22.1",
+ "deltos-assist",
  "deltos-data",
  "deltos-dock",
  "deltos-drivers",
@@ -1702,6 +1703,19 @@ dependencies = [
  "winresource",
  "x11rb",
  "zeroize",
+]
+
+[[package]]
+name = "deltos-assist"
+version = "0.2.3"
+dependencies = [
+ "deltos-data",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]

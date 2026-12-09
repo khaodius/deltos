@@ -33,6 +33,7 @@ use gpui::{
 };
 
 use crate::state::{AppState, StateEvent};
+use crate::ui::assist::AssistPanel;
 use crate::ui::connections::ConnectionsPanel;
 use crate::ui::graph::GraphPanel;
 use crate::ui::history::HistoryPanel;
@@ -69,6 +70,7 @@ pub enum PanelView {
     Tasks(Entity<TasksPanel>),
     Graph(Entity<GraphPanel>),
     Plugin(Entity<PluginPanel>),
+    Assist(Entity<AssistPanel>),
 }
 
 impl PanelView {
@@ -85,6 +87,7 @@ impl PanelView {
             PanelView::Tasks(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Graph(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Plugin(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Assist(v) => AnyView::from(v.clone()).cached(full),
         }
     }
 
@@ -100,6 +103,7 @@ impl PanelView {
             PanelView::Tasks(_) => "Tasks".into(),
             PanelView::Graph(_) => "Graph".into(),
             PanelView::Plugin(v) => v.read(cx).title(),
+            PanelView::Assist(_) => "Ask".into(),
         }
     }
 
@@ -115,6 +119,7 @@ impl PanelView {
             PanelView::Tasks(_) => Icon::Activity,
             PanelView::Graph(_) => Icon::Graph,
             PanelView::Plugin(_) => Icon::Function,
+            PanelView::Assist(_) => Icon::Search,
         }
     }
 
@@ -338,6 +343,10 @@ impl Workspace {
             PanelKind::Plugin { id } => {
                 let id = id.clone();
                 PanelView::Plugin(cx.new(|cx| PluginPanel::new(state, id, cx)))
+            }
+            PanelKind::Assist => {
+                let workspace = cx.entity().downgrade();
+                PanelView::Assist(cx.new(|cx| AssistPanel::new(state, workspace, cx)))
             }
         }
     }
@@ -780,7 +789,8 @@ impl Workspace {
     /// a query tab that runs at once, `popout` the big table with the inspector in its own
     /// window, `graph` the graph on the orders table's `user_id` column, `lint` a query tab
     /// with mistakes underlined and joins offered, `plugin` the first panel plugin from
-    /// `DELTOS_PLUGINS`, turned on for the session; anything else
+    /// `DELTOS_PLUGINS`, turned on for the session, `assist` the plain-language query panel;
+    /// anything else
     /// opens the 50 million row table.
     pub fn start_demo(&mut self, screen: &str, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| s.open_demo(cx));
@@ -802,6 +812,7 @@ impl Workspace {
                 connection: Some(connection),
                 text: "SELECT o.id, u.nam FROM orders o JOIN users u ON u.id = o.user_id\nWHERE o.status = NULL;\n\nDELETE FROM orders;\n\nSELECT * FROM orders o JOIN ".into(),
             },
+            "assist" => PanelKind::Assist,
             "plugin" => {
                 let first = cx.try_global::<crate::plugins::Plugins>().and_then(|p| {
                     p.installed

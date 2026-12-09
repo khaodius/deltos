@@ -122,6 +122,11 @@ pub struct SettingsPanel {
     /// Bumped by the motion preview's Play button, which restarts its animation.
     motion_preview: usize,
     layouts: Entity<LayoutsPage>,
+    assist_endpoint: Entity<TextInput>,
+    assist_model: Entity<TextInput>,
+    /// A new API key to save; the saved one is never read back into it.
+    assist_key: Entity<TextInput>,
+    assist_key_note: Option<SharedString>,
     _subs: Vec<Subscription>,
 }
 
@@ -226,6 +231,38 @@ impl SettingsPanel {
             let u = u.clone();
             subs.push(cx.observe(&u, |_, _, cx| cx.notify()));
         }
+        let assist_endpoint = text_input(
+            "http://localhost:11434/v1",
+            Some(s.assist.endpoint.clone()),
+            cx,
+        );
+        let assist_model = text_input(
+            "llama3.1, qwen2.5-coder, gpt-4o-mini",
+            Some(s.assist.model.clone()),
+            cx,
+        );
+        let assist_key = cx.new(|cx| TextInput::new("Not needed locally", cx).masked());
+        subs.push(cx.subscribe(&assist_endpoint, |this, input, e, cx| {
+            if matches!(e, InputEvent::Changed | InputEvent::Submit) {
+                let v = input.read(cx).text().trim().to_owned();
+                this.state.update(cx, |s, cx| {
+                    s.update_settings_quietly(cx, |s| s.assist.endpoint = v)
+                });
+            }
+        }));
+        subs.push(cx.subscribe(&assist_model, |this, input, e, cx| {
+            if matches!(e, InputEvent::Changed | InputEvent::Submit) {
+                let v = input.read(cx).text().trim().to_owned();
+                this.state.update(cx, |s, cx| {
+                    s.update_settings_quietly(cx, |s| s.assist.model = v)
+                });
+            }
+        }));
+        subs.push(cx.subscribe(&assist_key, |this, _, e, cx| {
+            if let InputEvent::Submit = e {
+                this.save_assist_key(cx);
+            }
+        }));
         let layouts = cx.new(|cx| LayoutsPage::new(state.clone(), cx));
         Self {
             layouts,
@@ -240,7 +277,45 @@ impl SettingsPanel {
             keys,
             theme_menu: false,
             motion_preview: 0,
+            assist_endpoint,
+            assist_model,
+            assist_key,
+            assist_key_note: None,
             _subs: subs,
+        }
+    }
+
+    /// Saves the typed API key in the keychain, or removes the saved one when `remove`.
+    fn keep_assist_key(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        let job = cx
+            .global::<crate::net::Net>()
+            .run_blocking(move || match key {
+                Some(k) => deltos_settings::secrets::set_assist_key(&k),
+                None => deltos_settings::secrets::delete_assist_key(),
+            });
+        let removing = self.assist_key.read(cx).text().is_empty();
+        cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|| Err("the keychain did not answer".into()));
+            this.update(cx, |this, cx| {
+                this.assist_key_note = Some(match result {
+                    Ok(()) if removing => "The saved key was removed.".into(),
+                    Ok(()) => "Saved in the system keychain.".into(),
+                    Err(e) => format!("The keychain refused it: {e}").into(),
+                });
+                this.assist_key.update(cx, |i, cx| i.clear(cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_assist_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.assist_key.read(cx).text().trim().to_owned();
+        if !key.is_empty() {
+            self.keep_assist_key(Some(key), cx);
         }
     }
 
@@ -1568,7 +1643,7 @@ impl SettingsPanel {
             ))
     }
 
-    fn editor(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    fn editor(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let e = self.state.read(cx).settings.editor.clone();
         let editor_picker = self.font_picker(FontTarget::Editor, e.font.clone(), t, cx);
         let w = cx.entity().downgrade();
@@ -1646,6 +1721,91 @@ impl SettingsPanel {
                 pick(|s| s.editor.clear_after_run = !s.editor.clear_after_run),
                 t,
             ))
+            .child(gap())
+            .child(self.assist_settings(t, window, cx))
+    }
+
+    fn assist_settings(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let a = self.state.read(cx).settings.assist.clone();
+        let w = cx.entity().downgrade();
+        let pick = move |f: fn(&mut Settings)| {
+            let w = w.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                w.update(cx, |this, cx| this.set(cx, f)).ok();
+            }
+        };
+        let mut g = group("Plain-language queries", t).child(toggle_row(
+            "Write queries from questions",
+            Some("Adds an Ask panel to the command palette. It sends the names, types, keys and indexes of the tables that fit the question to the model you set here, never rows, and opens the query it writes in a query tab without running it."),
+            ("assist", a.enabled),
+            pick(|s| s.assist.enabled = !s.assist.enabled),
+            t,
+        ));
+        if !a.enabled {
+            return g;
+        }
+        let wide = |input: &Entity<TextInput>, window: &Window, cx: &App| {
+            div()
+                .w(px(300.))
+                .child(field(input, t, window, cx))
+                .into_any_element()
+        };
+        g = g
+            .child(row(
+                "Endpoint",
+                Some("An OpenAI-style chat API: Ollama, llama.cpp, LM Studio, or a hosted service"),
+                wide(&self.assist_endpoint, window, cx),
+                t,
+            ))
+            .child(row("Model", None, wide(&self.assist_model, window, cx), t))
+            .child(row(
+                "API key",
+                Some("Kept in the system keychain. Sent only over https, or to this computer"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(field(&self.assist_key, t, window, cx)),
+                    )
+                    .child(
+                        button("assist-key-save", "Save", ButtonStyle::Secondary, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_assist_key(cx))),
+                    )
+                    .child(
+                        button("assist-key-remove", "Remove", ButtonStyle::Ghost, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.assist_key.update(cx, |i, cx| i.clear(cx));
+                                this.keep_assist_key(None, cx);
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                t,
+            ));
+        if let Some(note) = self.assist_key_note.clone() {
+            g = g.child(
+                div()
+                    .py(px(4.))
+                    .text_size(t.small_size)
+                    .text_color(t.text_muted)
+                    .child(note),
+            );
+        }
+        g.child(row(
+            "Tables per question",
+            Some("The most tables described to the model. Local models do better with fewer"),
+            stepper(
+                "assist-tables",
+                format!("{}", a.max_tables),
+                pick(|s| s.assist.max_tables = s.assist.max_tables.saturating_sub(5).max(1)),
+                pick(|s| s.assist.max_tables = (s.assist.max_tables + 5).min(100)),
+                t,
+            ),
+            t,
+        ))
     }
 
     fn updates(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -2279,7 +2439,7 @@ impl Render for SettingsPanel {
         let body = match self.section {
             Section::Appearance => self.appearance(&t, window, cx),
             Section::Data => self.data(&t, cx),
-            Section::Editor => self.editor(&t, cx),
+            Section::Editor => self.editor(&t, window, cx),
             Section::Updates => self.updates(&t, cx),
             Section::Keybindings => self.keybindings(&t, window, cx),
             Section::About => self.about(&t, cx),

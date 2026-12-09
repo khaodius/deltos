@@ -176,6 +176,7 @@ pub type Provider = fn(&Sources, &mut Vec<PaletteItem>);
 /// Every source of items, in the order they list before anything is typed.
 pub const PROVIDERS: &[Provider] = &[
     actions,
+    assist,
     plugin_panels,
     panels,
     connections,
@@ -310,6 +311,24 @@ fn actions(s: &Sources, out: &mut Vec<PaletteItem>) {
             move |window, cx| ws.update(cx, |w, cx| w.focus_object_search(window, cx)),
         )
         .search("objects search"),
+    );
+}
+
+/// The plain-language query panel, when it is turned on.
+fn assist(s: &Sources, out: &mut Vec<PaletteItem>) {
+    if !s.app_state().settings.assist.enabled {
+        return;
+    }
+    let ws = s.workspace.clone();
+    out.push(
+        PaletteItem::new(
+            "action:assist",
+            Kind::Action,
+            Icon::Search,
+            "Ask for a query in plain language",
+            move |_, cx| ws.update(cx, |w, cx| w.open(PanelKind::Assist, true, cx)),
+        )
+        .search("ai model natural language question write sql"),
     );
 }
 

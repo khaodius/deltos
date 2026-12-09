@@ -41,6 +41,8 @@ pub enum PanelKind {
     Plugin {
         id: String,
     },
+    /// Writing a query from a question in plain language.
+    Assist,
 }
 
 impl PanelKind {

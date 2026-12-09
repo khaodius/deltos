@@ -17,6 +17,13 @@ update manifest.
   connections, with or without their saved passwords, to a `.deltosvault` file locked with
   a passphrase (Argon2id and AES-256-GCM), and imports them back on another machine,
   Linux or Windows. Passwords go back into the system keychain.
+- **Plain-language queries, off by default.** Settings > Editor turns on an Ask panel that
+  writes a query from a question, using a model you run or pay for: Ollama, llama.cpp,
+  LM Studio, or any service with an OpenAI-style chat API, its key kept in the system
+  keychain. Each question reads the live connection's schema, keeps the tables that fit
+  and the tables their foreign keys lead to, and sends their names, types, keys and
+  indexes, or MongoDB field shapes, with the dialect named. Rows are never sent. The query
+  opens in a query tab and runs only when you run it.
 - **Plugins.** Panels can be added as WebAssembly plugins from a `plugins` folder next to
   the settings. Each runs in a sandbox with capped memory and work, stays off until turned
   on in Settings > Plugins, and reaches only what it asks for: read-only queries on the

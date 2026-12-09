@@ -22,6 +22,7 @@ deltos-dock.workspace = true
 deltos-drivers.workspace = true
 deltos-graph.workspace = true
 deltos-plugins.workspace = true
+deltos-assist.workspace = true
 deltos-grid.workspace = true
 deltos-settings.workspace = true
 deltos-ssh.workspace = true

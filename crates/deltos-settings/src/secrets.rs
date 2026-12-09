@@ -52,3 +52,21 @@ pub fn set_ssh_secret(connection_id: &str, secret: &str) -> Result<(), String> {
 pub fn delete_ssh_secret(connection_id: &str) -> Result<(), String> {
     delete_password(&ssh_key(connection_id))
 }
+
+/// The keychain entry for the plain-language query model's API key. Not a connection id:
+/// those are generated and never contain `#`.
+const ASSIST_KEY: &str = "#assist-api-key";
+
+/// The model API key, or `None` when there is none.
+pub fn assist_key() -> Result<Option<String>, String> {
+    password(ASSIST_KEY)
+}
+
+pub fn set_assist_key(key: &str) -> Result<(), String> {
+    set_password(ASSIST_KEY, key)
+}
+
+/// Removes the model API key. Removing one that is not there is not an error.
+pub fn delete_assist_key() -> Result<(), String> {
+    delete_password(ASSIST_KEY)
+}
