@@ -69,6 +69,7 @@ impl Assessment {
 pub fn assess(text: &str, kind: DriverKind) -> Assessment {
     match kind {
         DriverKind::Mongodb => assess_mongo(text),
+        DriverKind::Redis => assess_redis(text),
         DriverKind::Mysql => assess_sql(text, Dialect::Mysql),
         DriverKind::Sqlite => assess_sql(text, Dialect::Sqlite),
         _ => assess_sql(text, Dialect::Postgres),
@@ -681,6 +682,212 @@ pub fn assess_mongo(text: &str) -> Assessment {
     }
 }
 
+/// Judges Redis commands as typed for `redis-cli`. Text that does not parse runs nothing,
+/// so it counts as a read; a command not known to read counts as a write.
+#[cfg(feature = "redis")]
+pub fn assess_redis(text: &str) -> Assessment {
+    let Ok(commands) = crate::redis::command::parse(text) else {
+        return Assessment::read();
+    };
+    commands
+        .iter()
+        .map(redis_command)
+        .fold(Assessment::read(), Assessment::max)
+}
+
+#[cfg(not(feature = "redis"))]
+pub fn assess_redis(_text: &str) -> Assessment {
+    Assessment::new(Risk::Write, "a Redis command")
+}
+
+/// Redis commands that only read or report.
+#[cfg(feature = "redis")]
+const REDIS_READS: &[&str] = &[
+    "BITCOUNT",
+    "BITFIELD_RO",
+    "BITPOS",
+    "COMMAND",
+    "DBSIZE",
+    "DUMP",
+    "ECHO",
+    "EXISTS",
+    "EXPIRETIME",
+    "GEODIST",
+    "GEOHASH",
+    "GEOPOS",
+    "GEORADIUSBYMEMBER_RO",
+    "GEORADIUS_RO",
+    "GEOSEARCH",
+    "GET",
+    "GETBIT",
+    "GETRANGE",
+    "HEXISTS",
+    "HGET",
+    "HGETALL",
+    "HKEYS",
+    "HLEN",
+    "HMGET",
+    "HRANDFIELD",
+    "HSCAN",
+    "HSTRLEN",
+    "HVALS",
+    "INFO",
+    "KEYS",
+    "LASTSAVE",
+    "LCS",
+    "LINDEX",
+    "LLEN",
+    "LOLWUT",
+    "LPOS",
+    "LRANGE",
+    "MGET",
+    "PEXPIRETIME",
+    "PFCOUNT",
+    "PING",
+    "PTTL",
+    "RANDOMKEY",
+    "ROLE",
+    "SCAN",
+    "SCARD",
+    "SDIFF",
+    "SELECT",
+    "SINTER",
+    "SINTERCARD",
+    "SISMEMBER",
+    "SMEMBERS",
+    "SORT_RO",
+    "SMISMEMBER",
+    "SRANDMEMBER",
+    "SSCAN",
+    "STRLEN",
+    "SUBSTR",
+    "SUNION",
+    "TIME",
+    "TOUCH",
+    "TTL",
+    "TYPE",
+    "XINFO",
+    "XLEN",
+    "XPENDING",
+    "XRANGE",
+    "XREAD",
+    "XREVRANGE",
+    "ZCARD",
+    "ZCOUNT",
+    "ZDIFF",
+    "ZINTER",
+    "ZINTERCARD",
+    "ZLEXCOUNT",
+    "ZMSCORE",
+    "ZRANDMEMBER",
+    "ZRANGE",
+    "ZRANGEBYLEX",
+    "ZRANGEBYSCORE",
+    "ZRANK",
+    "ZREVRANGE",
+    "ZREVRANGEBYLEX",
+    "ZREVRANGEBYSCORE",
+    "ZREVRANK",
+    "ZSCAN",
+    "ZSCORE",
+    "ZUNION",
+    "JSON.GET",
+    "JSON.MGET",
+    "JSON.TYPE",
+    "JSON.STRLEN",
+    "JSON.OBJLEN",
+    "JSON.OBJKEYS",
+    "JSON.ARRLEN",
+    "FT.SEARCH",
+    "FT.AGGREGATE",
+    "FT.INFO",
+    "FT._LIST",
+    "FT.EXPLAIN",
+];
+
+/// Redis commands that read with one subcommand, by the subcommands that read.
+#[cfg(feature = "redis")]
+const REDIS_READING_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("CLIENT", &["ID", "INFO", "LIST", "GETNAME"]),
+    ("CONFIG", &["GET"]),
+    ("MEMORY", &["USAGE", "STATS", "DOCTOR"]),
+    ("OBJECT", &["ENCODING", "FREQ", "IDLETIME", "REFCOUNT"]),
+    ("SLOWLOG", &["GET", "LEN"]),
+    ("ACL", &["WHOAMI", "LIST", "USERS", "CAT"]),
+];
+
+#[cfg(feature = "redis")]
+fn redis_command(command: &crate::redis::command::Command) -> Assessment {
+    let name = command.name();
+    let sub = command
+        .args
+        .get(1)
+        .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+        .unwrap_or_default();
+    if REDIS_READS.contains(&name.as_str()) {
+        return Assessment::read();
+    }
+    if REDIS_READING_SUBCOMMANDS
+        .iter()
+        .any(|(n, subs)| *n == name && subs.contains(&sub.as_str()))
+    {
+        return Assessment::read();
+    }
+    if matches!(name.as_str(), "SORT" | "GEORADIUS" | "GEORADIUSBYMEMBER") {
+        let stores = command
+            .args
+            .iter()
+            .skip(1)
+            .any(|a| a.eq_ignore_ascii_case(b"STORE") || a.eq_ignore_ascii_case(b"STOREDIST"));
+        return if stores {
+            Assessment::new(Risk::Remove, format!("{name} … STORE"))
+        } else {
+            Assessment::read()
+        };
+    }
+    let both = || format!("{name} {sub}");
+    match (name.as_str(), sub.as_str()) {
+        // Whole databases, the server itself, or every script.
+        (
+            "FLUSHALL" | "FLUSHDB" | "SHUTDOWN" | "DEBUG" | "REPLICAOF" | "SLAVEOF" | "SWAPDB"
+            | "FAILOVER",
+            _,
+        ) => Assessment::new(Risk::Unbounded, name),
+        ("SCRIPT" | "FUNCTION", "FLUSH") | ("CLUSTER", "RESET" | "FLUSHSLOTS") => {
+            Assessment::new(Risk::Unbounded, both())
+        }
+        ("FUNCTION", "DELETE")
+        | ("ACL", "DELUSER")
+        | ("CLIENT", "KILL")
+        | ("XGROUP", "DESTROY" | "DELCONSUMER")
+        | ("CONFIG", "SET" | "RESETSTAT" | "REWRITE")
+        | ("MODULE", "UNLOAD") => Assessment::new(Risk::Remove, both()),
+        (
+            "DEL" | "UNLINK" | "GETDEL" | "HDEL" | "HGETDEL" | "SREM" | "ZREM" | "LREM" | "XDEL"
+            | "LTRIM" | "XTRIM" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX"
+            | "SPOP" | "LPOP" | "RPOP" | "LMPOP" | "ZMPOP" | "BLPOP" | "BRPOP" | "BLMPOP"
+            | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "ZPOPMIN" | "ZPOPMAX" | "EXPIRE" | "PEXPIRE"
+            | "EXPIREAT" | "PEXPIREAT" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
+            | "RESTORE" | "MIGRATE" | "JSON.DEL" | "JSON.FORGET" | "FT.DROPINDEX" | "FT.DROP",
+            _,
+        ) => Assessment::new(Risk::Remove, name),
+        // These overwrite the key they store into.
+        (
+            "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE"
+            | "ZDIFFSTORE" | "ZRANGESTORE" | "GEOSEARCHSTORE" | "BITOP" | "COPY",
+            _,
+        ) => Assessment::new(Risk::Remove, name),
+        // A script can run any command, FLUSHALL included.
+        ("EVAL" | "EVALSHA" | "FCALL", _) => {
+            Assessment::new(Risk::Remove, format!("{name} (a script)"))
+        }
+        ("RENAME" | "RENAMENX" | "MOVE" | "PERSIST", _) => Assessment::new(Risk::Alter, name),
+        // `EVAL` and modules can do anything; scripts marked read-only cannot write.
+        ("EVAL_RO" | "EVALSHA_RO" | "FCALL_RO", _) => Assessment::read(),
+        _ => Assessment::new(Risk::Write, name),
+    }
+}
+
 #[cfg(not(feature = "mongodb"))]
 pub fn assess_mongo(_text: &str) -> Assessment {
     Assessment::new(Risk::Write, "a MongoDB statement")
@@ -1211,5 +1418,42 @@ mod tests {
         );
         // The driver refuses what it cannot parse, so nothing runs.
         assert_eq!(m("db.orders.find({"), Risk::Read);
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn judges_redis_commands() {
+        let redis = |text: &str| assess(text, DriverKind::Redis).risk;
+        for text in [
+            "GET user:1",
+            "hgetall \"user:1\"",
+            "SCAN 0 MATCH user:* COUNT 100\nTTL user:1",
+            "CONFIG GET maxmemory",
+            "client list",
+            "# a comment",
+            "",
+        ] {
+            assert_eq!(redis(text), Risk::Read, "{text}");
+        }
+        assert_eq!(redis("SET a 1"), Risk::Write);
+        assert_eq!(redis("CONFIG SET maxmemory 1gb"), Risk::Remove);
+        assert_eq!(redis("EVAL \"return 1\" 0"), Risk::Remove);
+        assert_eq!(redis("MODULE.SOMETHING x"), Risk::Write);
+        assert_eq!(redis("RENAME a b"), Risk::Alter);
+        assert_eq!(redis("GET a\nDEL a"), Risk::Remove);
+        assert_eq!(redis("flushdb"), Risk::Unbounded);
+        assert_eq!(redis("SHUTDOWN NOSAVE"), Risk::Unbounded);
+        assert_eq!(redis("script flush"), Risk::Unbounded);
+        assert_eq!(redis("CLIENT KILL ID 5"), Risk::Remove);
+        assert_eq!(redis("SORT list STORE dest"), Risk::Remove);
+        assert_eq!(redis("SORT list LIMIT 0 10"), Risk::Read);
+        assert_eq!(redis("GEORADIUS g 0 0 5 km STORE d"), Risk::Remove);
+        assert_eq!(redis("BLPOP q 1"), Risk::Remove);
+        assert_eq!(redis("XREADGROUP GROUP g c STREAMS s >"), Risk::Write);
+        assert_eq!(
+            assess("CONFIG SET x 1", DriverKind::Redis).what,
+            "CONFIG SET"
+        );
+        assert_eq!(assess("FLUSHALL", DriverKind::Redis).what, "FLUSHALL");
     }
 }

@@ -351,6 +351,8 @@ pub fn query_completer(
         let analysis = match language {
             Language::Sql(d) => complete::analyze_sql(piece, at, d),
             Language::Mongo => complete::analyze_mongo(piece, at),
+            // Keys are data, not names to offer; commands are typed as in redis-cli.
+            Language::Redis => return None,
         };
         let prefix = &piece[analysis.prefix.clone()];
         let replace = base + analysis.prefix.start..base + analysis.prefix.end;
@@ -392,7 +394,7 @@ pub fn query_completer(
                         _ => ItemKind::Table,
                     };
                     let insert = match language {
-                        Language::Mongo => o.name.clone(),
+                        Language::Mongo | Language::Redis => o.name.clone(),
                         Language::Sql(_) => complete::quote_if_needed(dialect, &o.name),
                     };
                     let mut item = Item::new(o.name.clone(), kind, priority).insert(insert);

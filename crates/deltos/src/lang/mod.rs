@@ -18,6 +18,8 @@ pub enum Language {
     Sql(Dialect),
     /// The MongoDB shell subset the driver reads.
     Mongo,
+    /// Redis commands, typed as for `redis-cli`.
+    Redis,
 }
 
 impl Default for Language {
@@ -32,6 +34,7 @@ impl Language {
             DriverKind::Mysql => Language::Sql(Dialect::Mysql),
             DriverKind::Sqlite => Language::Sql(Dialect::Sqlite),
             DriverKind::Mongodb => Language::Mongo,
+            DriverKind::Redis => Language::Redis,
             _ => Language::Sql(Dialect::Postgres),
         }
     }
@@ -39,7 +42,7 @@ impl Language {
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             Language::Sql(d) => Some(d),
-            Language::Mongo => None,
+            Language::Mongo | Language::Redis => None,
         }
     }
 }

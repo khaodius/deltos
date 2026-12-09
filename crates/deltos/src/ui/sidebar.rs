@@ -171,6 +171,9 @@ impl ObjectsPanel {
                         "db.getCollection({}).find({{}}).limit(100)",
                         serde_json::Value::String(object.name.clone())
                     )
+                } else if kind == deltos_data::DriverKind::Redis {
+                    // A Redis "table" is a key pattern.
+                    format!("SCAN 0 MATCH {} COUNT 100", redis_word(&object.name))
                 } else {
                     format!("SELECT * FROM {qualified} LIMIT 100;")
                 };
@@ -742,4 +745,40 @@ fn structure_items(
         ));
     }
     items
+}
+
+/// `text` as one word of a Redis command: as it is when it has no spaces or quotes,
+/// otherwise in double quotes with backslash escapes, as `redis-cli` reads it.
+fn redis_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if plain {
+        return text.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quotes_redis_words() {
+        assert_eq!(super::redis_word("user:*"), "user:*");
+        assert_eq!(super::redis_word("a b"), "\"a b\"");
+        assert_eq!(super::redis_word("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(super::redis_word(""), "\"\"");
+    }
 }

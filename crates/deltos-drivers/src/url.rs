@@ -8,9 +8,9 @@ use deltos_data::{ConnectionConfig, DriverKind, Error, Result, TlsMode};
 use percent_encoding::percent_decode_str;
 
 /// The database kind a URL or path is for: `postgres://`, `postgresql://`, `mysql://`,
-/// `mariadb://`, `mongodb://`, `mongodb+srv://`, `sqlite://`, `duckdb://`, `file:` or a
-/// path to a `.db`, `.sqlite` or `.sqlite3` file (SQLite), or to a `.duckdb` file or a
-/// CSV, Parquet or JSON data file (DuckDB).
+/// `mariadb://`, `mongodb://`, `mongodb+srv://`, `redis://`, `rediss://`, `sqlite://`,
+/// `duckdb://`, `file:` or a path to a `.db`, `.sqlite` or `.sqlite3` file (SQLite), or to
+/// a `.duckdb` file or a CSV, Parquet or JSON data file (DuckDB).
 pub fn kind_from_url(url: &str) -> Option<DriverKind> {
     let url = url.trim();
     let scheme = url
@@ -25,6 +25,7 @@ pub fn kind_from_url(url: &str) -> Option<DriverKind> {
         "mongodb" | "mongodb+srv" => Some(DriverKind::Mongodb),
         "sqlite" | "sqlite3" => Some(DriverKind::Sqlite),
         "duckdb" => Some(DriverKind::Duckdb),
+        "redis" | "rediss" | "valkey" | "valkeys" => Some(DriverKind::Redis),
         _ => file_kind(url).or((scheme == "file").then_some(DriverKind::Sqlite)),
     }
 }
@@ -91,6 +92,15 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, ConnectionConfig)> {
     config.database = decode(path.trim_end_matches('/'));
     if kind == DriverKind::Mongodb && url.to_ascii_lowercase().starts_with("mongodb+srv") {
         config.tls = TlsMode::VerifyFull;
+    }
+    if kind == DriverKind::Redis {
+        let scheme = url
+            .split_once("://")
+            .map_or("", |(s, _)| s)
+            .to_ascii_lowercase();
+        if scheme == "rediss" || scheme == "valkeys" {
+            config.tls = TlsMode::VerifyFull;
+        }
     }
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -192,6 +202,8 @@ mod tests {
         assert_eq!(kind_from_url("postgresql://x"), Some(DriverKind::Postgres));
         assert_eq!(kind_from_url("MariaDB://x"), Some(DriverKind::Mysql));
         assert_eq!(kind_from_url("mongodb+srv://x"), Some(DriverKind::Mongodb));
+        assert_eq!(kind_from_url("rediss://x"), Some(DriverKind::Redis));
+        assert_eq!(kind_from_url("valkey://x"), Some(DriverKind::Redis));
         assert_eq!(kind_from_url("sqlite::memory:"), Some(DriverKind::Sqlite));
         assert_eq!(
             kind_from_url("/home/me/app.sqlite3"),
@@ -282,5 +294,24 @@ mod tests {
         ] {
             let _ = parse_url(junk);
         }
+    }
+
+    #[test]
+    fn reads_redis_urls() {
+        let (kind, c) = parse_url("rediss://app:s%40cret@cache.example:6380/2").expect("parse");
+        assert_eq!(kind, DriverKind::Redis);
+        assert_eq!(
+            (
+                c.host.as_str(),
+                c.port,
+                c.user.as_str(),
+                c.database.as_str()
+            ),
+            ("cache.example", Some(6380), "app", "2")
+        );
+        assert_eq!(c.password.as_deref(), Some("s@cret"));
+        assert_eq!(c.tls, TlsMode::VerifyFull);
+        let (_, c) = parse_url("redis://localhost").expect("parse");
+        assert_ne!(c.tls, TlsMode::VerifyFull);
     }
 }

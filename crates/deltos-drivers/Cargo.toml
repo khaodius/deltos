@@ -10,7 +10,7 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["postgres", "mysql", "sqlite", "duckdb", "mongodb"]
+default = ["postgres", "mysql", "sqlite", "duckdb", "mongodb", "redis"]
 postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:bytes", "tls"]
 mysql = ["dep:mysql_async"]
 sqlite = ["dep:rusqlite"]
@@ -18,6 +18,8 @@ sqlite = ["dep:rusqlite"]
 # with no download at run time.
 duckdb = ["dep:duckdb"]
 mongodb = ["dep:mongodb", "dep:bson"]
+# Redis and servers that speak its protocol: Valkey, KeyDB, Dragonfly.
+redis = ["dep:redis", "tls"]
 # Shared rustls setup. Every driver uses the ring provider, which builds with a plain C
 # compiler on Linux, macOS and Windows MSVC and needs no system OpenSSL.
 tls = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
@@ -46,6 +48,8 @@ duckdb = { version = "1.20001", optional = true, default-features = false, featu
 
 mongodb = { version = "3.10", optional = true, default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver"] }
 bson = { version = "3.1", optional = true, features = ["serde_json-1"] }
+
+redis = { version = "1.8", optional = true, default-features = false, features = ["tokio-rustls-comp", "tls-rustls-insecure", "acl"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

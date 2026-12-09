@@ -322,6 +322,7 @@ impl ConnectionsPanel {
             DriverKind::Sqlite => ("", "", "/path/to/file.db"),
             DriverKind::Duckdb => ("", "", "file.duckdb, data.parquet, a folder, or empty"),
             DriverKind::Mongodb => ("27017", "optional", "admin"),
+            DriverKind::Redis => ("6379", "optional", "0"),
             DriverKind::Mssql => ("1433", "sa", "master"),
             _ => ("", "", ""),
         };

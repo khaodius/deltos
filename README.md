@@ -1,6 +1,6 @@
 # Deltos
 
-A native database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB and MongoDB, on Windows and Linux.
+A native database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, MongoDB and Redis, on Windows and Linux.
 
 [![CI](https://github.com/khaodius/deltos/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/khaodius/deltos/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/khaodius/deltos?display_name=tag&sort=semver)](https://github.com/khaodius/deltos/releases/latest)
@@ -26,6 +26,7 @@ table you open. There is no browser engine inside it.
 | SQLite             | yes               | yes       | SQL          | yes                    |
 | DuckDB             | yes               | yes       | SQL          | yes                    |
 | MongoDB            | yes               | yes       | Shell syntax | yes                    |
+| Redis and Valkey   | yes               | yes       | Commands     | no                     |
 
 DuckDB also opens data files on their own: a CSV, TSV, Parquet or JSON file, a glob such as
 `logs/*.parquet`, or a folder of them, each shown as a view and read in place, never loaded
@@ -49,7 +50,14 @@ nowhere until you query it. Integers, floats, booleans and bytes keep their type
 arrive as text, ready for a cast such as `born::DATE`. To read another DuckDB file, `ATTACH`
 it instead.
 
-Cassandra, Redis, ClickHouse and SQL Server are next. Every driver implements the same
+Redis shows each database's keys as tables, one per key prefix (`user:*`, `session:*`) plus
+`*` for all of them, with each key's type, TTL, size and value. Keys are listed with `SCAN`,
+never `KEYS`, so a database of any size opens without blocking the server. Strings, TTLs and
+key names edit in place; anything else is a command in the editor, typed as for `redis-cli`.
+Redis has no read-only sessions, so a read-only Redis connection is kept read-only by Deltos,
+which refuses every command not known to only read. Redis Cluster is not supported yet.
+
+Cassandra, ClickHouse and SQL Server are next. Every driver implements the same
 contract in [`deltos-data`](crates/deltos-data), so the table view, editor and shortcuts work
 the same everywhere.
 
