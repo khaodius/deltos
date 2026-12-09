@@ -4,6 +4,28 @@ Packages for every version are attached to its
 [release](https://github.com/khaodius/deltos/releases), with SHA-256 checksums and a signed
 update manifest.
 
+## Unreleased
+
+- **Joins from foreign keys.** After `JOIN`, the editor suggests the tables related to the
+  ones already in the statement, each with its `ON` condition filled in and a short alias,
+  and after `ON` it suggests the conditions that link the tables on either side.
+- **SQL checked while typing.** Unclosed strings, comments and brackets, `UPDATE` or
+  `DELETE` without `WHERE`, comparisons with `= NULL`, and tables and columns the
+  connection does not have are underlined, with the reason at the bottom of the editor.
+  Settings > Editor turns it off.
+- **Encrypted connection files.** The connection list's import menu exports any of your
+  connections, with or without their saved passwords, to a `.deltosvault` file locked with
+  a passphrase (Argon2id and AES-256-GCM), and imports them back on another machine,
+  Linux or Windows. Passwords go back into the system keychain.
+- **Plugins.** Panels can be added as WebAssembly plugins from a `plugins` folder next to
+  the settings. Each runs in a sandbox with capped memory and work, stays off until turned
+  on in Settings > Plugins, and reaches only what it asks for: read-only queries on the
+  active connection, on a separate read-only connection where the database has one, or
+  TCP to the servers it names. A new version, or one that asks for more, is off until
+  turned on again. Panel plugins open from the command palette and dock like any panel.
+  The interface for driver plugins is fixed in `docs/PLUGINS.md`; their connections come
+  in a later version. `examples/plugins/quick-peek` is a complete panel in Rust.
+
 ## 0.2.3 - 2026-11-26
 
 - **Export laid out like Adminer's.** Export on a database, schema or table opens one
