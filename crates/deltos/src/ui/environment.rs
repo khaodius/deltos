@@ -1,8 +1,8 @@
 //! How a connection's environment shows wherever the connection is in use: a line along
-//! the top of the window, a border around it in safe mode, the tab of each of its tables and queries, the status bars, the
-//! connection list and the confirm bar. The tag colors come from
-//! [`ConnectionTag::color`]; Local, Development and Testing stay quiet, Staging is
-//! clear and Production is loud.
+//! the top of the window, a border around it in safe mode, the tab of each of its tables
+//! and queries, the status bars, the connection list and the confirm bar. The tag colors
+//! come from [`ConnectionTag::color`]; Local, Development and Testing stay quiet, Staging
+//! is clear and Production is loud.
 
 use deltos_settings::ConnectionTag;
 use gpui::{AnyElement, App, FontWeight, Hsla, IntoElement, SharedString, div, prelude::*, px};

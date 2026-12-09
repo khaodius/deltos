@@ -114,7 +114,7 @@ pub struct HistoryPanel {
 
 impl HistoryPanel {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search", cx));
+        let search = cx.new(|cx| TextInput::new("Search: words, \"a phrase\", is:failed", cx));
         let mut subs = vec![
             cx.subscribe(&state, |this, _, e, cx| match e {
                 StateEvent::History | StateEvent::ActiveSession => {
@@ -231,7 +231,14 @@ impl HistoryPanel {
         for p in wanted {
             let input = cx.new(|cx| {
                 let mut i = TextInput::new("Value", cx);
-                i.set_text(p.default.clone(), cx);
+                // Without a default the field starts with the placeholder itself, so
+                // a query that only looks like it has placeholders opens unchanged.
+                let start = if p.default.is_empty() {
+                    format!("{{{{{}}}}}", p.name)
+                } else {
+                    p.default.clone()
+                };
+                i.set_text(start, cx);
                 i.select_everything(cx);
                 i
             });
@@ -587,8 +594,7 @@ impl HistoryPanel {
             .min_h_0()
             .overflow_y_scroll()
             .flex()
-            .flex_col()
-            .children(self.fill_form(t, window, cx));
+            .flex_col();
         for (ix, snippet) in items.into_iter().enumerate() {
             let row = self.saved_row(ix, snippet, t, window, cx);
             list = list.child(row);
@@ -989,10 +995,19 @@ fn civil(days: i64) -> (i64, u32, u32) {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
+        if let Some(snippet) = snippets::take_fill_request(cx) {
+            self.tab = Tab::Saved;
+            self.use_snippet(Rc::new(snippet), false, window, cx);
+        }
         let header = self.header(&t, window, cx);
         let list = match self.tab {
             Tab::History => self.history_list(&t, cx),
             Tab::Saved => self.saved_list(&t, window, cx),
+        };
+        // Above the list, so it stays in view whichever query asked for it.
+        let fill = match self.tab {
+            Tab::Saved => self.fill_form(&t, window, cx),
+            Tab::History => None,
         };
         div()
             .size_full()
@@ -1000,6 +1015,7 @@ impl Render for HistoryPanel {
             .flex()
             .flex_col()
             .child(header)
+            .children(fill)
             .child(list)
     }
 }

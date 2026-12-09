@@ -53,6 +53,9 @@ pub struct SnippetStore {
     write: Option<Task<()>>,
     /// The query editor used last, for "insert at cursor".
     last_editor: Option<WeakEntity<Editor>>,
+    /// A saved query with placeholders opened from elsewhere, such as the command
+    /// palette, for the History panel to ask for its values.
+    fill_request: Option<Snippet>,
 }
 
 struct Snippets(Entity<SnippetStore>);
@@ -68,6 +71,7 @@ pub fn start(paths: Option<&Paths>, cx: &mut App) {
         loaded: path.is_none(),
         write: None,
         last_editor: None,
+        fill_request: None,
     });
     cx.set_global(Snippets(store.clone()));
     let Some(path) = path else {
@@ -431,6 +435,25 @@ pub fn open(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
     state.update(cx, |s, cx| s.open(kind, true, cx));
 }
 
+/// Opens `snippet`, first asking for the values of its placeholders when it has any: the
+/// History panel opens and asks. For places that can't ask themselves.
+pub fn open_or_ask(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
+    let Some(store) = store(cx).filter(|_| !placeholders(&snippet.text).is_empty()) else {
+        open(state, snippet, cx);
+        return;
+    };
+    store.update(cx, |s, cx| {
+        s.fill_request = Some(snippet.clone());
+        cx.notify();
+    });
+    state.update(cx, |s, cx| s.open(PanelKind::History, true, cx));
+}
+
+/// Takes the saved query waiting for its values, if there is one.
+pub fn take_fill_request(cx: &mut App) -> Option<Snippet> {
+    store(cx)?.update(cx, |s, _| s.fill_request.take())
+}
+
 /// Remembers the query editor used last, for [`insert_at_cursor`].
 pub fn set_last_editor(editor: &Entity<Editor>, cx: &mut App) {
     if let Some(store) = store(cx) {
@@ -612,6 +635,7 @@ mod tests {
             loaded: true,
             write: None,
             last_editor: None,
+            fill_request: None,
         };
         let mut again = snippet("", "daily", None);
         again.text = "select 2".into();

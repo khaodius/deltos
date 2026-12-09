@@ -11,13 +11,16 @@ use gpui::{AnyElement, App, FontWeight, IntoElement, SharedString, Window, div, 
 
 use crate::lang::plan::{Plan, PlanNode, PlanSource};
 use crate::theme::Theme;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::{Tooltip, caption, switch, thousands};
 
 /// Lines drawn at most; a plan larger than this is cut with a note.
 const MAX_LINES: usize = 2_000;
 
-/// A node with at least this share of the plan's own time (or cost) is called slow.
+/// A measured node with at least this share of the plan's own time is called slow...
 const SLOW_SHARE: f32 = 0.2;
+/// ...when it also took at least this many milliseconds of its own.
+const SLOW_MS: f64 = 1.0;
 
 /// Folds or unfolds the node at a line of [`Plan::lines`].
 pub type OnFold = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -125,7 +128,14 @@ pub fn tree(plan: &Plan, folded: &HashSet<usize>, on_fold: OnFold, t: &Theme) ->
         let line = lines[ix];
         let hot = hottest == Some(ix);
         let below = under.get(ix).copied().unwrap_or(0);
-        let fold = (below > 0).then(|| (ix, folded.contains(&ix), below, on_fold.clone()));
+        let holds_hottest = hottest.is_some_and(|h| h > ix && h <= ix + below);
+        let fold = (below > 0).then(|| Fold {
+            line: ix,
+            folded: folded.contains(&ix),
+            hidden: below,
+            holds_hottest,
+            on_fold: on_fold.clone(),
+        });
         list = list.child(row(
             line.node,
             line.depth,
@@ -182,32 +192,61 @@ fn misestimate_label(ratio: f64) -> String {
     format!("{times}× {way} rows than estimated")
 }
 
+/// A node with steps under it, which folds.
+struct Fold {
+    line: usize,
+    folded: bool,
+    hidden: usize,
+    /// The most expensive step is among those under it.
+    holds_hottest: bool,
+    on_fold: OnFold,
+}
+
 fn row(
     node: &PlanNode,
     depth: usize,
     hot: bool,
     share: Option<f32>,
-    fold: Option<(usize, bool, usize, OnFold)>,
+    fold: Option<Fold>,
     (show_cost, show_rows, show_time): (bool, bool, bool),
     (max_cost, max_time): (f64, f64),
     t: &Theme,
 ) -> impl IntoElement {
-    let slow = share.is_some_and(|s| s >= SLOW_SHARE);
+    // Shares of estimated cost are shown, but only measured time makes a node slow.
+    let measured = node.self_time_ms.is_some();
+    let slow =
+        share.is_some_and(|s| s >= SLOW_SHARE) && node.self_time_ms.is_some_and(|ms| ms >= SLOW_MS);
+    let strip = if measured { t.warning } else { t.accent };
     let title_color = if hot || slow { t.warning } else { t.text };
     let misestimate = node.misestimate();
-    let folded = fold.as_ref().is_some_and(|f| f.1);
-    let hidden = fold.as_ref().map_or(0, |f| f.2);
+    let folded = fold.as_ref().is_some_and(|f| f.folded);
+    let hidden = fold.as_ref().map_or(0, |f| f.hidden);
+    let hides_hottest = fold.as_ref().is_some_and(|f| f.folded && f.holds_hottest);
     let marker: AnyElement = match fold {
-        Some((ix, folded, _, on_fold)) => div()
-            .id(("plan-fold", ix))
+        Some(Fold {
+            line,
+            folded,
+            on_fold,
+            ..
+        }) => div()
+            .id(("plan-fold", line))
             .flex_none()
             .w(px(14.))
-            .text_size(t.small_size)
+            .h(px(16.))
+            .flex()
+            .items_center()
             .text_color(t.text_muted)
             .cursor_pointer()
             .hover(|s| s.text_color(t.text))
-            .child(if folded { "▸" } else { "▾" })
-            .on_click(move |_, window, cx| on_fold(ix, window, cx))
+            .child(
+                icon(if folded {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                })
+                .size(px(11.)),
+            )
+            .on_click(move |_, window, cx| on_fold(line, window, cx))
             .into_any_element(),
         None => div()
             .flex_none()
@@ -237,7 +276,7 @@ fn row(
                 .mr(px(7.))
                 .rounded_full()
                 .when_some(share, |el, s| {
-                    el.bg(t.warning.opacity((0.12 + 0.88 * s).min(1.0)))
+                    el.bg(strip.opacity((0.12 + 0.88 * s).min(1.0)))
                 }),
         )
         .child(
@@ -321,9 +360,14 @@ fn row(
                                     .text_size(t.small_size)
                                     .text_color(t.text_faint)
                                     .child(format!(
-                                        "{} {} folded",
+                                        "{} {} folded{}",
                                         thousands(hidden as u64),
-                                        if hidden == 1 { "step" } else { "steps" }
+                                        if hidden == 1 { "step" } else { "steps" },
+                                        if hides_hottest {
+                                            ", the most expensive among them"
+                                        } else {
+                                            ""
+                                        }
                                     )),
                             )
                         })

@@ -1276,6 +1276,7 @@ impl ConnectionsPanel {
         let read_only = f.read_only;
         let safe_mode = f.safe_mode;
         let safe_on = safe_mode.is_on(f.tag);
+        let confirm_writes = self.state.read(cx).settings.data.confirm_production_writes;
         let weak_safe = cx.entity().downgrade();
         let masked = f.password.read(cx).is_masked();
         let kind = f.kind;
@@ -1464,18 +1465,18 @@ impl ConnectionsPanel {
                                     .text_size(t.small_size)
                                     .text_color(t.text_muted)
                                     .whitespace_normal()
-                                    .child(match (safe_mode, safe_on) {
-                                        (SafeMode::Auto, true) => {
-                                            "On for this tag: a colored border, every write confirmed, row counts before UPDATE and DELETE."
-                                        }
-                                        (SafeMode::Auto, false) => {
+                                    .child(match (safe_mode, safe_on, confirm_writes) {
+                                        (SafeMode::Auto, false, _) => {
                                             "Off for this tag. Staging and Production turn it on."
                                         }
-                                        (_, true) => {
-                                            "A colored border, every write confirmed, row counts before UPDATE and DELETE."
-                                        }
-                                        (_, false) => {
+                                        (_, false, _) => {
                                             "Only statements that drop, truncate or touch every row are confirmed."
+                                        }
+                                        (_, true, true) => {
+                                            "A colored border, and every write and ALTER is confirmed. UPDATE and DELETE offer a dry run."
+                                        }
+                                        (_, true, false) => {
+                                            "A colored border, and ALTER is confirmed. Settings → Data can confirm every write too."
                                         }
                                     }),
                             )

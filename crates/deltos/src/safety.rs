@@ -35,8 +35,9 @@ pub struct Environment {
 impl Environment {
     /// The open session `id`, or the saved connection when it is not open.
     ///
-    /// Safe mode is read from the saved connection even while it is open, so turning it on
-    /// or off takes effect at once, without connecting again.
+    /// Safe mode is read from the saved connection even while it is open, so switching it
+    /// takes effect at once. A changed tag, like a changed name, waits for the next
+    /// connect.
     pub fn of(state: &AppState, id: &str) -> Option<Self> {
         let saved = state.saved_or_unsaved(id);
         let safe_mode = saved.map_or(SafeMode::Auto, |c| c.safe_mode);
@@ -79,7 +80,7 @@ pub struct Confirm {
 /// - Everywhere, with "Confirm destructive statements" on: `UPDATE` and `DELETE` without
 ///   `WHERE`, `DROP` and `TRUNCATE`.
 /// - In safe mode (staging and production unless the connection says otherwise), also
-///   `ALTER`, and with "Confirm every write on production" on, any statement that is not
+///   `ALTER`, and with "Confirm every write in safe mode" on, any statement that is not
 ///   a read.
 ///
 /// A read-only connection asks nothing: it refuses the statement itself.

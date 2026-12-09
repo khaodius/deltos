@@ -2,12 +2,14 @@
 //! documents a MongoDB update, replace or delete would, so the person can see it before
 //! the write runs.
 //!
-//! The count is capped at [`CAP`] rows, so it costs at most what the write would spend
-//! finding its rows, and usually far less. It is built only for statements this module
-//! fully understands: one statement, one table, a plain `WHERE`. Anything else (joins,
-//! `UPDATE ... FROM`, `WITH`, `WHERE CURRENT OF`, MySQL's `/*! */` code comments) gets
-//! no count rather than a wrong one. Every count is checked with
-//! [`classify`](crate::classify) to be a read before it is offered.
+//! The count is capped at [`CAP`] rows, so it scans no more than the write would to find
+//! its rows, and often far less. It is built only for statements this module fully
+//! understands: one statement, one table, a plain `WHERE` that calls only built-in
+//! functions without side effects. Anything else (joins, `UPDATE ... FROM`, `WITH`,
+//! `WHERE CURRENT OF`, `nextval` or a function of the database's own, MySQL's `/*! */`
+//! code comments) gets no count rather than a wrong one, or one with side effects.
+//! Every count is checked with [`classify`](crate::classify) to be a read before it is
+//! offered.
 
 use deltos_data::DriverKind;
 
@@ -82,7 +84,7 @@ fn sql_reading(text: &str, dialect: Dialect, other_escapes: bool) -> Option<DryR
     if pieces.next().is_some() {
         return None;
     }
-    let parts = parts(text, piece)?;
+    let parts = parts(text, piece, dialect)?;
     let (limit, cap) = match parts.limit {
         Some(n) if n <= CAP => (n, None),
         _ => (CAP + 1, Some(CAP)),
@@ -102,21 +104,137 @@ fn sql_reading(text: &str, dialect: Dialect, other_escapes: bool) -> Option<DryR
     })
 }
 
-/// Words that end the table name of an `UPDATE` or `DELETE`, or its condition.
-const TAIL_WORDS: &[&str] = &["WHERE", "RETURNING", "ORDER", "LIMIT"];
+/// Words that end the table of an `UPDATE` or `DELETE`, or its condition. `RETURNING`
+/// is one only where it is a reserved word; MySQL takes it for a column name, and a
+/// MariaDB statement that returns rows gets no count.
+fn tail_words(dialect: Dialect) -> &'static [&'static str] {
+    match dialect {
+        Dialect::Mysql => &["WHERE", "ORDER", "LIMIT"],
+        Dialect::Postgres | Dialect::Sqlite => &["WHERE", "RETURNING", "ORDER", "LIMIT"],
+    }
+}
 
-fn parts<'a>(text: &'a str, t: &[Token<'a>]) -> Option<Parts<'a>> {
+/// Functions a condition may call: built-ins that only compute a value. A condition
+/// that calls anything else (a function of the database's own, `nextval`, `pg_sleep`,
+/// an advisory lock) gets no count, because the count would run it before the person
+/// confirmed anything. Keywords that may stand before a parenthesis are listed too.
+const PURE_CALLS: &[&str] = &[
+    // Keywords.
+    "all",
+    "and",
+    "any",
+    "as",
+    "between",
+    "by",
+    "case",
+    "distinct",
+    "else",
+    "except",
+    "exists",
+    "filter",
+    "from",
+    "having",
+    "in",
+    "intersect",
+    "is",
+    "join",
+    "like",
+    "not",
+    "on",
+    "or",
+    "over",
+    "select",
+    "some",
+    "then",
+    "union",
+    "values",
+    "when",
+    "where",
+    // Built-in functions without side effects.
+    "abs",
+    "array",
+    "avg",
+    "cast",
+    "ceil",
+    "ceiling",
+    "char_length",
+    "coalesce",
+    "concat",
+    "count",
+    "date",
+    "date_part",
+    "date_trunc",
+    "datetime",
+    "extract",
+    "floor",
+    "greatest",
+    "ifnull",
+    "isnull",
+    "json_extract",
+    "json_extract_path_text",
+    "jsonb_extract_path_text",
+    "julianday",
+    "least",
+    "left",
+    "length",
+    "lower",
+    "ltrim",
+    "max",
+    "min",
+    "mod",
+    "now",
+    "nullif",
+    "octet_length",
+    "position",
+    "power",
+    "replace",
+    "right",
+    "round",
+    "row",
+    "rtrim",
+    "sqrt",
+    "strftime",
+    "substr",
+    "substring",
+    "sum",
+    "time",
+    "to_char",
+    "to_date",
+    "to_timestamp",
+    "trim",
+    "unixepoch",
+    "upper",
+];
+
+/// Whether every call in `tokens` is one of [`PURE_CALLS`]. A quoted name before a
+/// parenthesis is a call of something else.
+fn only_pure_calls(tokens: &[Token]) -> bool {
+    tokens.windows(2).all(|w| {
+        w[1].kind != Kind::Open
+            || match w[0].kind {
+                Kind::Word => PURE_CALLS.iter().any(|f| w[0].text.eq_ignore_ascii_case(f)),
+                Kind::Other => !w[0].text.starts_with(['"', '`', '[']),
+                _ => true,
+            }
+    })
+}
+
+fn parts<'a>(text: &'a str, t: &[Token<'a>], dialect: Dialect) -> Option<Parts<'a>> {
     let head = t.first()?;
     if head.kind != Kind::Word {
         return None;
     }
     let depth = head.depth;
+    let tails = tail_words(dialect);
+    if dialect == Dialect::Mysql && t.iter().any(|x| x.depth == depth && x.is("RETURNING")) {
+        return None;
+    }
     let top = |i: usize, words: &[&str]| {
         t.get(i)
             .is_some_and(|x| x.depth == depth && words.iter().any(|w| x.is(w)))
     };
     let mut i = 1;
-    let target_end;
+    let (start, end, rest);
     if head.is("DELETE") {
         while top(i, &["LOW_PRIORITY", "QUICK", "IGNORE"]) {
             i += 1;
@@ -125,62 +243,118 @@ fn parts<'a>(text: &'a str, t: &[Token<'a>]) -> Option<Parts<'a>> {
             return None;
         }
         i += 1;
-        let start = i;
-        while i < t.len() && !top(i, TAIL_WORDS) {
-            if top(i, &["USING"]) {
-                return None;
-            }
+        start = i;
+        while i < t.len() && !top(i, tails) {
             i += 1;
         }
-        target_end = i;
-        i = start;
+        end = i;
+        rest = i;
     } else if head.is("UPDATE") {
         while top(i, &["LOW_PRIORITY", "IGNORE"]) {
             i += 1;
         }
         // SQLite's `UPDATE OR REPLACE` and the like.
-        if top(i, &["OR"]) {
+        if dialect == Dialect::Sqlite && top(i, &["OR"]) {
             i += 2;
         }
-        let start = i;
+        start = i;
         while i < t.len() && !top(i, &["SET"]) {
             i += 1;
         }
-        target_end = i;
+        end = i;
         // Past the assignments, to what follows them.
         let mut j = i + 1;
-        while j < t.len() && !top(j, TAIL_WORDS) {
+        while j < t.len() && !top(j, tails) {
             if top(j, &["FROM"]) {
                 return None;
             }
             j += 1;
         }
-        let target = span(text, t.get(start..target_end)?)?;
-        let target = check_target(t.get(start..target_end)?, depth).then_some(target)?;
-        return tail(text, t, j, depth, target);
+        rest = j;
     } else {
         return None;
     }
-    let target_tokens = t.get(i..target_end)?;
-    let target = span(text, target_tokens)?;
-    if !check_target(target_tokens, depth) {
+    let target_tokens = t.get(start..end)?;
+    if !plain_target(target_tokens, dialect) {
         return None;
     }
-    tail(text, t, target_end, depth, target)
+    let target = span(text, target_tokens)?;
+    tail(text, t, rest, depth, dialect, target)
 }
 
-/// A single table, perhaps with an alias: no list, no join.
-fn check_target(tokens: &[Token], depth: u32) -> bool {
-    !tokens.is_empty()
-        && !tokens.iter().any(|x| {
-            x.depth == depth
-                && (x.kind == Kind::Comma
-                    || x.is("JOIN")
-                    || x.is("SET")
-                    || x.is("FROM")
-                    || x.is("USING"))
+/// Whether the tokens name one table, in the shapes an `UPDATE` or `DELETE` of one table
+/// takes: `[ONLY] name[.name…] [*] [[AS] alias]`, with MySQL's `PARTITION (…)` and
+/// SQLite's `[NOT] INDEXED [BY index]`. Anything more (a join, a list) is refused.
+fn plain_target(t: &[Token], dialect: Dialect) -> bool {
+    let is_name = |x: Option<&Token>| {
+        x.is_some_and(|x| match x.kind {
+            Kind::Word => !["PARTITION", "INDEXED", "NOT", "AS", "ONLY"]
+                .iter()
+                .any(|w| x.is(w)),
+            Kind::Other => x.text.starts_with(['"', '`', '[']),
+            _ => false,
         })
-        && tokens[0].kind != Kind::Open
+    };
+    let mut i = 0;
+    if dialect == Dialect::Postgres && t.first().is_some_and(|x| x.is("ONLY")) {
+        i += 1;
+    }
+    if !is_name(t.get(i)) {
+        return false;
+    }
+    i += 1;
+    while t.get(i).is_some_and(|x| x.text == ".") {
+        if !is_name(t.get(i + 1)) {
+            return false;
+        }
+        i += 2;
+    }
+    if dialect == Dialect::Postgres && t.get(i).is_some_and(|x| x.text == "*") {
+        i += 1;
+    }
+    let (mut alias, mut partition, mut indexed) = (false, false, false);
+    while i < t.len() {
+        if !alias && t[i].is("AS") && is_name(t.get(i + 1)) {
+            alias = true;
+            i += 2;
+        } else if !alias && is_name(t.get(i)) {
+            alias = true;
+            i += 1;
+        } else if dialect == Dialect::Mysql
+            && !partition
+            && t[i].is("PARTITION")
+            && t.get(i + 1).is_some_and(|x| x.kind == Kind::Open)
+        {
+            // Partition names and commas up to the closing parenthesis.
+            let mut j = i + 2;
+            while t
+                .get(j)
+                .is_some_and(|x| matches!(x.kind, Kind::Word | Kind::Comma))
+            {
+                j += 1;
+            }
+            if !t.get(j).is_some_and(|x| x.kind == Kind::Close) {
+                return false;
+            }
+            partition = true;
+            i = j + 1;
+        } else if dialect == Dialect::Sqlite && !indexed && t[i].is("NOT") {
+            if !t.get(i + 1).is_some_and(|x| x.is("INDEXED")) {
+                return false;
+            }
+            indexed = true;
+            i += 2;
+        } else if dialect == Dialect::Sqlite && !indexed && t[i].is("INDEXED") {
+            if !t.get(i + 1).is_some_and(|x| x.is("BY")) || !is_name(t.get(i + 2)) {
+                return false;
+            }
+            indexed = true;
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// `WHERE`, `ORDER BY`, `LIMIT` and `RETURNING` from `i` on.
@@ -189,11 +363,16 @@ fn tail<'a>(
     t: &[Token<'a>],
     mut i: usize,
     depth: u32,
+    dialect: Dialect,
     target: &'a str,
 ) -> Option<Parts<'a>> {
     let top = |i: usize, words: &[&str]| {
         t.get(i)
             .is_some_and(|x| x.depth == depth && words.iter().any(|w| x.is(w)))
+    };
+    let after_condition: &[&str] = match dialect {
+        Dialect::Mysql => &["ORDER", "LIMIT"],
+        _ => &["RETURNING", "ORDER", "LIMIT"],
     };
     let mut condition = None;
     if top(i, &["WHERE"]) {
@@ -202,10 +381,14 @@ fn tail<'a>(
             return None;
         }
         let start = i;
-        while i < t.len() && !top(i, &["RETURNING", "ORDER", "LIMIT"]) {
+        while i < t.len() && !top(i, after_condition) {
             i += 1;
         }
-        condition = Some(span(text, t.get(start..i)?)?);
+        let tokens = t.get(start..i)?;
+        if !only_pure_calls(tokens) {
+            return None;
+        }
+        condition = Some(span(text, tokens)?);
     }
     if top(i, &["ORDER"]) {
         while i < t.len() && !top(i, &["RETURNING", "LIMIT"]) {
@@ -221,8 +404,15 @@ fn tail<'a>(
         limit = Some(n.text.parse::<u64>().ok()?);
         i += 2;
     }
-    if i < t.len() && !top(i, &["RETURNING"]) {
-        return None;
+    if i < t.len() {
+        // Only `RETURNING`, which does not change what is counted, may follow, and
+        // nothing that would have been part of the statement's own clauses after it.
+        if dialect == Dialect::Mysql
+            || !top(i, &["RETURNING"])
+            || (i + 1..t.len()).any(|j| top(j, &["WHERE", "ORDER", "LIMIT", "SET", "FROM"]))
+        {
+            return None;
+        }
     }
     Some(Parts {
         target,
@@ -237,10 +427,20 @@ fn span<'a>(text: &'a str, tokens: &[Token<'a>]) -> Option<&'a str> {
     let base = text.as_ptr() as usize;
     let first = tokens.first()?;
     let last = tokens.last()?;
-    let start = (first.text.as_ptr() as usize).checked_sub(base)?;
+    let mut start = (first.text.as_ptr() as usize).checked_sub(base)?;
     let end = (last.text.as_ptr() as usize)
         .checked_sub(base)?
         .checked_add(last.text.len())?;
+    // The tokenizer folds PostgreSQL's `E` prefix into the string after it; it belongs
+    // to the text, or `E'a\\b'` would read as another value.
+    let bytes = text.as_bytes();
+    if first.text.starts_with('\'')
+        && start > 0
+        && matches!(bytes[start - 1], b'e' | b'E')
+        && (start < 2 || !(bytes[start - 2].is_ascii_alphanumeric() || bytes[start - 2] == b'_'))
+    {
+        start -= 1;
+    }
     let out = text.get(start..end)?;
     (!out.trim().is_empty()).then_some(out)
 }
@@ -374,6 +574,47 @@ mod tests {
         // Read both ways, a backslash before a quote ends the string in different places.
         assert!(my("UPDATE t SET a = 'it\\'s' WHERE b = 1").is_none());
         assert!(my("UPDATE t SET a = 'C:\\dir' WHERE b = 1").is_some());
+    }
+
+    #[test]
+    fn findings_from_review() {
+        // The `E` of an escape string stays with it.
+        assert_eq!(
+            pg("DELETE FROM t WHERE E'a\\\\b' = col").as_deref(),
+            Some(count("t WHERE (E'a\\\\b' = col)", CAP + 1).as_str())
+        );
+        let my = |sql: &str| dry_run(sql, DriverKind::Mysql).map(|d| d.statement);
+        // Joins of any spelling are refused.
+        assert!(my("UPDATE a STRAIGHT_JOIN b ON a.id = b.id SET a.x = 1 WHERE b.y = 2").is_none());
+        assert!(my("UPDATE a NATURAL JOIN b SET a.x = 1").is_none());
+        assert!(pg("UPDATE a LEFT JOIN b ON a.id = b.id SET x = 1").is_none());
+        // `returning` is a column name in MySQL, and the WHERE after it is kept.
+        assert!(my("UPDATE t SET returning = 1 WHERE id = 2").is_none());
+        assert!(pg("UPDATE t SET a = 1 RETURNING a WHERE id = 2").is_none());
+        // Calls with side effects are never made by a count.
+        for sql in [
+            "DELETE FROM t WHERE id = nextval('s')",
+            "DELETE FROM t WHERE process_job(id)",
+            "DELETE FROM t WHERE pg_advisory_lock(1) IS NOT NULL",
+            "DELETE FROM t WHERE id IN (SELECT id FROM u WHERE pg_sleep(100) IS NULL)",
+            "DELETE FROM t WHERE \"f\"(id)",
+        ] {
+            assert!(pg(sql).is_none(), "{sql}");
+        }
+        assert!(my("DELETE FROM t WHERE sleep(100) = 0").is_none());
+        // Built-ins that only compute are fine.
+        assert!(
+            pg("DELETE FROM t WHERE lower(name) IN (SELECT lower(n) FROM u WHERE EXISTS (SELECT 1)) AND at < now()")
+                .is_some()
+        );
+        // Shapes of one table that are allowed.
+        assert!(pg("DELETE FROM ONLY s.t * AS x WHERE x.a = 1").is_some());
+        assert!(my("DELETE FROM t PARTITION (p0, p1) WHERE a = 1").is_some());
+        assert!(my("DELETE FROM `db`.`t` AS x WHERE x.a = 1").is_some());
+        assert!(dry_run("DELETE FROM t INDEXED BY i WHERE a = 1", DriverKind::Sqlite).is_some());
+        assert!(dry_run("UPDATE t NOT INDEXED SET a = 1", DriverKind::Sqlite).is_some());
+        assert!(pg("DELETE FROM t x y WHERE a = 1").is_none());
+        assert!(pg("DELETE FROM 'x' WHERE a = 1").is_none());
     }
 
     #[test]

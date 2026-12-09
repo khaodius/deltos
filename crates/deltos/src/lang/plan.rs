@@ -41,6 +41,8 @@ pub struct PlanNode {
     pub estimated_rows: Option<f64>,
     /// Rows the node produced when the plan ran.
     pub actual_rows: Option<f64>,
+    /// How many times the node ran, where the database says (PostgreSQL's loops).
+    pub loops: Option<f64>,
     /// Milliseconds in this node and everything under it, when the plan ran.
     pub time_ms: Option<f64>,
     pub self_time_ms: Option<f64>,
@@ -69,11 +71,14 @@ impl PlanNode {
     /// the usual reason a planner picks a slow join or scan.
     pub fn misestimate(&self) -> Option<f64> {
         let (e, a) = (self.estimated_rows?, self.actual_rows?);
-        if !e.is_finite() || !a.is_finite() {
+        // A node that never ran has nothing to compare.
+        let loops = self.loops.unwrap_or(1.0);
+        if !e.is_finite() || !a.is_finite() || !loops.is_finite() || loops <= 0.0 {
             return None;
         }
-        // Counts under one row are noise: 0 against 1 is not a bad estimate.
-        let ratio = a.max(1.0) / e.max(1.0);
+        // Compared per loop, where counts under one row are noise: PostgreSQL rounds a
+        // loop's average down to 0 rows, and never expects fewer than 1.
+        let ratio = (a / loops).max(1.0) / (e / loops).max(1.0);
         (!(1.0 / MISESTIMATE..MISESTIMATE).contains(&ratio)).then_some(ratio)
     }
 }
@@ -474,8 +479,9 @@ fn pg_node(n: &Map<String, Json>, depth: usize) -> PlanNode {
         }
     }
     let loops = num(n.get("Actual Loops")).unwrap_or(1.0).max(1.0);
-    // A node that ran no loops (a branch never taken) expected nothing either.
-    let estimate_loops = num(n.get("Actual Loops")).map_or(1.0, |l| l.max(0.0));
+    // The estimate is per loop too. A node that never ran keeps the planner's number.
+    let ran_loops = num(n.get("Actual Loops"));
+    let estimate_loops = ran_loops.map_or(1.0, |l| l.max(1.0));
     let children: Vec<PlanNode> = if depth < MAX_DEPTH {
         n.get("Plans")
             .and_then(Json::as_array)
@@ -502,6 +508,7 @@ fn pg_node(n: &Map<String, Json>, depth: usize) -> PlanNode {
         self_cost: cost.map(|c| (c - child_cost).max(0.0)),
         cost,
         estimated_rows: num(n.get("Plan Rows")).map(|r| r * estimate_loops),
+        loops: ran_loops,
         actual_rows,
         self_time_ms: time_ms.map(|t| (t - child_time).max(0.0)),
         time_ms,
@@ -718,6 +725,8 @@ fn mysql_table(t: &Map<String, Json>, depth: usize) -> PlanNode {
         self_cost: own,
         estimated_rows: num(t.get("rows_examined_per_scan")).or_else(|| num(t.get("rows"))),
         actual_rows: num(t.get("r_rows")),
+        // MariaDB's estimate and `r_rows` are both per scan, so they compare as they are.
+        loops: None,
         time_ms: num(t.get("r_table_time_ms")).or_else(|| num(t.get("r_total_time_ms"))),
         warning: access == "ALL",
         children: Vec::new(),
@@ -1071,6 +1080,22 @@ mod tests {
         assert_eq!(node(0.0, 1.0).misestimate(), None);
         assert_eq!(node(0.0, 0.0).misestimate(), None);
         assert_eq!(node(f64::NAN, 1.0).misestimate(), None);
+        // 1,000 loops averaging under a row each, against 1 a loop expected.
+        let inner = PlanNode {
+            loops: Some(1000.0),
+            ..node(1000.0, 0.0)
+        };
+        assert_eq!(inner.misestimate(), None);
+        let never = PlanNode {
+            loops: Some(0.0),
+            ..node(500.0, 0.0)
+        };
+        assert_eq!(never.misestimate(), None);
+        let off = PlanNode {
+            loops: Some(10.0),
+            ..node(10.0, 5000.0)
+        };
+        assert_eq!(off.misestimate(), Some(500.0));
         assert_eq!(PlanNode::default().misestimate(), None);
         assert!(Plan::default().shares().is_empty());
     }
