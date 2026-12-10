@@ -195,6 +195,19 @@ pub fn preview_statements(
             .map(|e| mongo_statement(object, columns, e))
             .collect();
     }
+    if kind == DriverKind::Cassandra {
+        // The statements the driver runs, or why it would refuse one.
+        return edits
+            .iter()
+            .filter_map(
+                |e| match deltos_drivers::cassandra::edit_statement(object, columns, e) {
+                    Ok(Some(s)) => Some(format!("{};", s.text)),
+                    Ok(None) => None,
+                    Err(e) => Some(format!("-- {e}")),
+                },
+            )
+            .collect();
+    }
     let table = table_name(kind, object);
     edits
         .iter()

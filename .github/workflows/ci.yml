@@ -189,12 +189,25 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      cassandra:
+        image: cassandra:5
+        env:
+          MAX_HEAP_SIZE: 1G
+          HEAP_NEWSIZE: 200M
+        ports:
+          - 9042:9042
+        options: >-
+          --health-cmd "cqlsh -e 'DESCRIBE KEYSPACES'"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 30
     env:
       DELTOS_TEST_POSTGRES_URL: postgres://deltos:deltos@localhost:5432/deltos
       DELTOS_TEST_MYSQL_URL: mysql://root:root@localhost:3306/deltos
       DELTOS_TEST_MARIADB_URL: mysql://root:root@localhost:3307/deltos
       DELTOS_TEST_MONGODB_URL: mongodb://localhost:27017
       DELTOS_TEST_REDIS_URL: redis://localhost:6379/0
+      DELTOS_TEST_CASSANDRA_URL: cassandra://localhost:9042
     steps:
       - uses: actions/checkout@v5
 

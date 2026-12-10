@@ -72,8 +72,52 @@ pub fn assess(text: &str, kind: DriverKind) -> Assessment {
         DriverKind::Redis => assess_redis(text),
         DriverKind::Mysql => assess_sql(text, Dialect::Mysql),
         DriverKind::Sqlite => assess_sql(text, Dialect::Sqlite),
+        DriverKind::Cassandra => assess_cql(text),
         _ => assess_sql(text, Dialect::Postgres),
     }
+}
+
+/// Judges CQL text. Each statement is read with PostgreSQL's rules once what CQL reads
+/// differently (its comments, strings and `$$` bodies) is taken out, so text the server
+/// skips cannot hide a statement from the classifier, nor text it runs be skipped. A
+/// batch's statements are judged one by one. `USE` only picks a keyspace.
+#[cfg(feature = "cassandra")]
+pub fn assess_cql(text: &str) -> Assessment {
+    use crate::cassandra::cql;
+    cql::statement_ranges(text)
+        .into_iter()
+        .map(|range| {
+            let statement = &text[range];
+            if cql::use_target(statement).is_some() {
+                return Assessment::read();
+            }
+            let text = cql::for_assessment(statement);
+            let judged = assess_sql(&text, Dialect::Postgres);
+            // Only CQL's own reads count as reads: PostgreSQL also reads `TABLE`,
+            // `VALUES`, `WITH`, `SHOW` and `EXPLAIN` as such, which CQL has not.
+            let verb = text
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| !w.is_empty())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            // `LIST` and `DESCRIBE` read the schema and the roles; PostgreSQL has no such
+            // statements and would call them writes.
+            if matches!(verb.as_str(), "LIST" | "DESCRIBE" | "DESC") {
+                return Assessment::read();
+            }
+            if judged.is_read_only() && verb != "SELECT" {
+                Assessment::new(Risk::Write, "a statement Deltos can't read")
+            } else {
+                judged
+            }
+        })
+        .fold(Assessment::read(), Assessment::max)
+}
+
+/// Without the Cassandra driver, CQL is judged as PostgreSQL's SQL.
+#[cfg(not(feature = "cassandra"))]
+pub fn assess_cql(text: &str) -> Assessment {
+    assess_sql(text, Dialect::Postgres)
 }
 
 /// Judges SQL text in `dialect`.
@@ -1019,6 +1063,34 @@ mod tests {
 
     fn my(sql: &str) -> Risk {
         assess(sql, DriverKind::Mysql).risk
+    }
+
+    #[test]
+    fn judges_cql() {
+        let cql = |text: &str| assess(text, DriverKind::Cassandra).risk;
+        assert_eq!(cql("SELECT * FROM ks.t WHERE k = 1"), Risk::Read);
+        assert_eq!(cql("INSERT INTO t (k) VALUES (1)"), Risk::Write);
+        assert_eq!(
+            cql("BEGIN BATCH INSERT INTO t (k) VALUES (1); APPLY BATCH"),
+            Risk::Write
+        );
+        assert_eq!(cql("// a comment\nDROP TABLE t"), Risk::Remove);
+        assert_eq!(cql("TRUNCATE t"), Risk::Remove);
+        assert_eq!(cql("ALTER TABLE t ADD c int"), Risk::Alter);
+        assert_eq!(cql("SELECT '//' FROM t"), Risk::Read);
+        // CQL's block comments do not nest, and `//` after `*/` still starts a comment.
+        assert_eq!(cql("/* /* */ DROP TABLE t"), Risk::Remove);
+        assert_eq!(cql("/* c *///x\nDROP TABLE t"), Risk::Remove);
+        assert_eq!(cql("SELECT $a$ FROM t; DROP TABLE t; $a$"), Risk::Remove);
+        assert_eq!(cql("USE shop"), Risk::Read);
+        assert_eq!(cql("USE shop; TRUNCATE t"), Risk::Remove);
+        // A carriage return ends a line comment, as it does for the server.
+        assert_eq!(cql("-- x\rTRUNCATE\nTABLE t"), Risk::Remove);
+        assert_eq!(cql("-- x\rDROP\nTABLE t"), Risk::Remove);
+        assert_eq!(cql("-- x\rINSERT INTO t (k)\nVALUES (1)"), Risk::Write);
+        assert_eq!(cql("TABLE t"), Risk::Write);
+        assert_eq!(cql("LIST ROLES"), Risk::Read);
+        assert_eq!(cql("DESCRIBE KEYSPACES"), Risk::Read);
     }
 
     fn lite(sql: &str) -> Risk {

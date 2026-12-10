@@ -1,5 +1,5 @@
-//! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB, MongoDB and
-//! Redis, each implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a
+//! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB, MongoDB,
+//! Redis, and Cassandra and ScyllaDB, each implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a
 //! cargo feature of the same name (all on by default).
 //!
 //! # Design
@@ -49,7 +49,8 @@
         feature = "sqlite",
         feature = "duckdb",
         feature = "mongodb",
-        feature = "redis"
+        feature = "redis",
+        feature = "cassandra"
     )),
     allow(dead_code, unused_imports)
 )]
@@ -71,6 +72,8 @@ mod util;
 #[cfg(feature = "tls")]
 mod tls;
 
+#[cfg(feature = "cassandra")]
+pub mod cassandra;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 #[cfg(feature = "mongodb")]
@@ -102,6 +105,8 @@ pub fn driver(kind: DriverKind) -> Option<Arc<dyn Driver>> {
         DriverKind::Mongodb => Some(Arc::new(mongodb::MongoDriver)),
         #[cfg(feature = "redis")]
         DriverKind::Redis => Some(Arc::new(redis::RedisDriver)),
+        #[cfg(feature = "cassandra")]
+        DriverKind::Cassandra => Some(Arc::new(cassandra::CassandraDriver)),
         _ => None,
     }
 }
@@ -153,6 +158,10 @@ mod tests {
             cfg!(feature = "mongodb")
         );
         assert_eq!(kinds.contains(&DriverKind::Redis), cfg!(feature = "redis"));
+        assert_eq!(
+            kinds.contains(&DriverKind::Cassandra),
+            cfg!(feature = "cassandra")
+        );
         for kind in kinds {
             assert_eq!(driver(kind).map(|d| d.kind()), Some(kind));
         }

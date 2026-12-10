@@ -174,6 +174,11 @@ impl ObjectsPanel {
                 } else if kind == deltos_data::DriverKind::Redis {
                     // A Redis "table" is a key pattern.
                     format!("SCAN 0 MATCH {} COUNT 100", redis_word(&object.name))
+                } else if kind == deltos_data::DriverKind::Cassandra {
+                    format!(
+                        "SELECT * FROM {} LIMIT 100;",
+                        edit::table_name(kind, object)
+                    )
                 } else {
                     format!("SELECT * FROM {qualified} LIMIT 100;")
                 };

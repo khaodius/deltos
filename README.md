@@ -1,6 +1,7 @@
 # Deltos
 
-A native database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, MongoDB and Redis, on Windows and Linux.
+A native database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, MongoDB, Redis,
+Cassandra and ScyllaDB, on Windows and Linux.
 
 [![CI](https://github.com/khaodius/deltos/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/khaodius/deltos/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/khaodius/deltos?display_name=tag&sort=semver)](https://github.com/khaodius/deltos/releases/latest)
@@ -19,14 +20,15 @@ table you open. There is no browser engine inside it.
 
 ## Databases
 
-| Database           | Browse and filter | Edit rows | Query editor | Cancel a running query |
-| ------------------ | :---------------: | :-------: | :----------: | :--------------------: |
-| PostgreSQL         | yes               | yes       | SQL          | yes                    |
-| MySQL and MariaDB  | yes               | yes       | SQL          | yes                    |
-| SQLite             | yes               | yes       | SQL          | yes                    |
-| DuckDB             | yes               | yes       | SQL          | yes                    |
-| MongoDB            | yes               | yes       | Shell syntax | yes                    |
-| Redis and Valkey   | yes               | yes       | Commands     | no                     |
+| Database               | Browse and filter | Edit rows | Query editor | Cancel a running query |
+| ---------------------- | :---------------: | :-------: | :----------: | :--------------------: |
+| PostgreSQL             | yes               | yes       | SQL          | yes                    |
+| MySQL and MariaDB      | yes               | yes       | SQL          | yes                    |
+| SQLite                 | yes               | yes       | SQL          | yes                    |
+| DuckDB                 | yes               | yes       | SQL          | yes                    |
+| MongoDB                | yes               | yes       | Shell syntax | yes                    |
+| Redis and Valkey       | yes               | yes       | Commands     | yes                    |
+| Cassandra and ScyllaDB | yes               | yes       | CQL          | yes                    |
 
 DuckDB also opens data files on their own: a CSV, TSV, Parquet or JSON file, a glob such as
 `logs/*.parquet`, or a folder of them, each shown as a view and read in place, never loaded
@@ -57,7 +59,15 @@ key names edit in place; anything else is a command in the editor, typed as for 
 Redis has no read-only sessions, so a read-only Redis connection is kept read-only by Deltos,
 which refuses every command not known to only read. Redis Cluster is not supported yet.
 
-Cassandra, ClickHouse and SQL Server are next. Every driver implements the same
+Cassandra and ScyllaDB show keyspaces with their tables and materialized views. Tables page
+with the server's own paging, so any part of a table of any size opens at once; rows come in
+token order and cannot be sorted, and filters run with `ALLOW FILTERING`. Edits locate rows
+by their whole primary key and use `IF EXISTS` and `IF NOT EXISTS`, so an edit never revives
+a deleted row or overwrites a new one. Requests all go through the node you connect to, which
+works through SSH tunnels, Docker and NAT; add the option `routing=cluster` to reach every
+node directly. TLS is not available for Cassandra yet.
+
+ClickHouse and SQL Server are next. Every driver implements the same
 contract in [`deltos-data`](crates/deltos-data), so the table view, editor and shortcuts work
 the same everywhere.
 

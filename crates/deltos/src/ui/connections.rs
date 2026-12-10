@@ -323,6 +323,7 @@ impl ConnectionsPanel {
             DriverKind::Duckdb => ("", "", "file.duckdb, data.parquet, a folder, or empty"),
             DriverKind::Mongodb => ("27017", "optional", "admin"),
             DriverKind::Redis => ("6379", "optional", "0"),
+            DriverKind::Cassandra => ("9042", "optional", "keyspace, optional"),
             DriverKind::Mssql => ("1433", "sa", "master"),
             _ => ("", "", ""),
         };

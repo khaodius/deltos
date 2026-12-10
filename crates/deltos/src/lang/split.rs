@@ -12,6 +12,7 @@ pub fn statement_ranges(text: &str, language: Language) -> Vec<Range<usize>> {
         Language::Sql(dialect) => deltos_drivers::sql::split_statements(text, dialect),
         Language::Mongo => mongo_statements(text),
         Language::Redis => deltos_drivers::redis::command::statement_ranges(text),
+        Language::Cql => deltos_drivers::cassandra::cql::statement_ranges(text),
     }
 }
 

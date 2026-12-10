@@ -20,6 +20,8 @@ pub enum Language {
     Mongo,
     /// Redis commands, typed as for `redis-cli`.
     Redis,
+    /// Cassandra's CQL: SQL-like, with its own comments and batches.
+    Cql,
 }
 
 impl Default for Language {
@@ -35,6 +37,7 @@ impl Language {
             DriverKind::Sqlite => Language::Sql(Dialect::Sqlite),
             DriverKind::Mongodb => Language::Mongo,
             DriverKind::Redis => Language::Redis,
+            DriverKind::Cassandra => Language::Cql,
             _ => Language::Sql(Dialect::Postgres),
         }
     }
@@ -42,7 +45,8 @@ impl Language {
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             Language::Sql(d) => Some(d),
-            Language::Mongo | Language::Redis => None,
+            // CQL has no EXPLAIN, and the SQL formatter would not know its batches.
+            Language::Mongo | Language::Redis | Language::Cql => None,
         }
     }
 }

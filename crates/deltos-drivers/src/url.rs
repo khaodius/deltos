@@ -26,6 +26,7 @@ pub fn kind_from_url(url: &str) -> Option<DriverKind> {
         "sqlite" | "sqlite3" => Some(DriverKind::Sqlite),
         "duckdb" => Some(DriverKind::Duckdb),
         "redis" | "rediss" | "valkey" | "valkeys" => Some(DriverKind::Redis),
+        "cassandra" | "scylla" | "scylladb" | "cql" => Some(DriverKind::Cassandra),
         _ => file_kind(url).or((scheme == "file").then_some(DriverKind::Sqlite)),
     }
 }
@@ -313,5 +314,21 @@ mod tests {
         assert_eq!(c.tls, TlsMode::VerifyFull);
         let (_, c) = parse_url("redis://localhost").expect("parse");
         assert_ne!(c.tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn reads_cassandra_urls() {
+        let (kind, c) = parse_url("cassandra://app:pw@node1:9043,node2/shop").expect("parse");
+        assert_eq!(kind, DriverKind::Cassandra);
+        assert_eq!(
+            (
+                c.host.as_str(),
+                c.port,
+                c.user.as_str(),
+                c.database.as_str()
+            ),
+            ("node1", Some(9043), "app", "shop")
+        );
+        assert_eq!(kind_from_url("scylla://db"), Some(DriverKind::Cassandra));
     }
 }
