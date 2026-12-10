@@ -53,12 +53,16 @@ fn builds_connection_info() {
     assert_eq!(info.redis_settings().password(), Some("secret"));
     assert_eq!(tls_attempts(&url_password), [false]);
     assert!(matches!(info.addr(), rd::ConnectionAddr::TcpTls { .. }));
-    let socket = ConnectionConfig {
-        url: Some("redis+unix:///tmp/redis.sock".into()),
-        ..Default::default()
-    };
-    let info = connection_info(&socket, true, false).expect("info");
-    assert!(matches!(info.addr(), rd::ConnectionAddr::Unix(p) if p.ends_with("redis.sock")));
+    // Unix sockets exist only on Unix; elsewhere the client refuses them.
+    #[cfg(unix)]
+    {
+        let socket = ConnectionConfig {
+            url: Some("redis+unix:///tmp/redis.sock".into()),
+            ..Default::default()
+        };
+        let info = connection_info(&socket, true, false).expect("info");
+        assert!(matches!(info.addr(), rd::ConnectionAddr::Unix(p) if p.ends_with("redis.sock")));
+    }
     // The URL is not repeated in an error, since it can hold a password.
     let bad = ConnectionConfig {
         url: Some("redis://:hunter2@[bad".into()),
@@ -156,6 +160,12 @@ fn resumes_after_the_last_key() {
     // "a" was deleted: the batch shifted, and the key still says where to go on.
     assert_eq!(resume_at(&keys[1..], &at(2, Some("b"))), 1);
     assert_eq!(resume_at(&keys, &at(9, None)), 4);
+    // "b" itself is gone: resume at the first key after it.
+    let without_b: Vec<Vec<u8>> = ["a", "c", "d"]
+        .iter()
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
+    assert_eq!(resume_at(&without_b, &at(2, Some("b"))), 1);
     let p = at(3, Some("c"));
     assert_eq!(position(&Some(position_key(&p))), Some(p));
 }
