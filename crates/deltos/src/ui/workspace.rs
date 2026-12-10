@@ -1728,14 +1728,25 @@ impl Workspace {
 
     /// The title for panel window `id`: its active panel.
     pub fn window_title(&self, id: WindowId, cx: &App) -> SharedString {
-        let tree = self.layout.dock.window(id).map(|f| &f.tree);
-        let active = tree.and_then(|t| match &t.root {
-            Some(Node::Stack(s)) => s.active_panel(),
-            _ => t.panels().first().copied(),
-        });
-        active
+        self.window_front(id)
             .and_then(|p| self.views.get(&p))
             .map_or_else(|| "Deltos".into(), |v| v.title(cx))
+    }
+
+    /// The connection of the panel in front in the floating window `id`, for its safe
+    /// mode border.
+    pub fn window_connection(&self, id: WindowId, cx: &App) -> Option<String> {
+        self.window_front(id)
+            .and_then(|p| self.views.get(&p))
+            .and_then(|v| v.connection(cx))
+    }
+
+    fn window_front(&self, id: WindowId) -> Option<PanelId> {
+        let tree = self.layout.dock.window(id).map(|f| &f.tree);
+        tree.and_then(|t| match &t.root {
+            Some(Node::Stack(s)) => s.active_panel(),
+            _ => t.panels().first().copied(),
+        })
     }
 }
 

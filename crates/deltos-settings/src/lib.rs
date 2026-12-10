@@ -636,8 +636,8 @@ pub struct Data {
     pub spill_limit_mb: u32,
     /// Asks before running statements that drop, truncate or delete without a WHERE.
     pub confirm_destructive: bool,
-    /// Asks before every statement that writes on a connection tagged Staging or
-    /// Production.
+    /// Asks before every statement that writes on a connection in safe mode (see
+    /// [`SafeMode`]).
     pub confirm_production_writes: bool,
     /// Counts rows exactly instead of using the server's estimate.
     pub exact_counts: bool,
@@ -804,6 +804,39 @@ impl ConnectionTag {
     }
 }
 
+/// Whether a connection is in safe mode: its window gets a colored border, every write
+/// is confirmed, and `UPDATE` and `DELETE` show how many rows they match before they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SafeMode {
+    /// On for connections tagged Staging or Production.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl SafeMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "By tag",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+
+    /// Whether safe mode applies to a connection tagged `tag`.
+    pub const fn is_on(self, tag: ConnectionTag) -> bool {
+        match self {
+            Self::Auto => matches!(tag, ConnectionTag::Staging | ConnectionTag::Production),
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
 /// A connection the person saved. The password is in the keychain, not here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -818,6 +851,8 @@ pub struct SavedConnection {
     pub save_password: bool,
     /// Refuses every statement that could change data, and row edits.
     pub read_only: bool,
+    /// See [`SafeMode`]. Files from before it existed load as `Auto`.
+    pub safe_mode: SafeMode,
 }
 
 impl Default for SavedConnection {
@@ -830,6 +865,7 @@ impl Default for SavedConnection {
             tag: ConnectionTag::None,
             save_password: true,
             read_only: false,
+            safe_mode: SafeMode::Auto,
         }
     }
 }
@@ -1193,6 +1229,23 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_follows_the_tag_unless_set() {
+        let old = "[[connections]]\nid = \"a\"\nname = \"A\"\ntag = \"production\"\n";
+        let s = Settings::from_toml(old).unwrap();
+        let c = &s.connections[0];
+        assert_eq!(c.safe_mode, SafeMode::Auto);
+        assert!(c.safe_mode.is_on(c.tag));
+        assert!(SafeMode::Auto.is_on(ConnectionTag::Staging));
+        assert!(!SafeMode::Auto.is_on(ConnectionTag::Development));
+        assert!(SafeMode::On.is_on(ConnectionTag::None));
+        assert!(!SafeMode::Off.is_on(ConnectionTag::Production));
+        let mut s = s;
+        s.connections[0].safe_mode = SafeMode::Off;
+        let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+        assert_eq!(back.connections[0].safe_mode, SafeMode::Off);
+    }
+
+    #[test]
     fn keeps_the_ssh_tunnel_without_its_secret() {
         let mut s = Settings::default();
         s.connections.push(SavedConnection {
@@ -1238,6 +1291,7 @@ mod tests {
             tag: ConnectionTag::Production,
             save_password: true,
             read_only: true,
+            safe_mode: SafeMode::On,
         });
         s.layout = SavedLayout::default_for(Some("local"));
         s.layout.panels.push(SavedPanel {

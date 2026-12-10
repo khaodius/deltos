@@ -556,7 +556,7 @@ fn saved_queries(s: &Sources, out: &mut Vec<PaletteItem>) {
         let app = s.state.clone();
         out.push(
             PaletteItem::new(id, Kind::SavedQuery, Icon::Code, title, move |_, cx| {
-                crate::snippets::open(&app, &snippet, cx)
+                crate::snippets::open_or_ask(&app, &snippet, cx)
             })
             .search(format!("saved query {detail}"))
             .detail(detail),

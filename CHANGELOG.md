@@ -6,6 +6,29 @@ update manifest.
 
 ## Unreleased
 
+- **Safe mode per connection.** A connection's form has Safe mode: By tag (on for Staging
+  and Production, as before), On or Off. A window that shows a connection in safe mode,
+  the main one or a torn-off panel, gets a border in the tag's color. In safe mode `ALTER`
+  is confirmed, and every write too while Settings → Data → Confirm every write in safe
+  mode is on. Switching it takes effect without connecting again.
+- **Dry run before UPDATE and DELETE.** When the confirm bar asks about an `UPDATE` or
+  `DELETE` on one table, or a MongoDB update, replace or delete, Dry run counts the rows
+  or documents it would change, up to 100,000, without changing them. The count is an
+  ordinary task that Stop cancels, and Run waits for it. Statements it can't count
+  exactly, such as joins, `UPDATE ... FROM` or conditions that call functions with side
+  effects, offer no dry run.
+- **Placeholders in saved queries.** Write `{{name}}` or `{{name:default}}` in a saved
+  query, and opening or inserting it, from the History panel or the command palette,
+  first asks for the values. They go in as typed.
+- **Better history search.** The History panel's search takes several words, all of
+  which must match, `"a phrase"` in quotes, and `is:failed` for the statements that
+  failed. It also matches the connection's name.
+- **Plans that point at the problem.** Each step of a plan shows its share of the whole
+  plan's time, or cost before it runs, as a percentage and a strip down its left edge.
+  Measured steps that take a fifth of the time are marked slow, and steps whose row count
+  is ten times off the planner's estimate say so. Steps fold, with a note when a folded
+  step hides the most expensive one. PostgreSQL estimates now count every loop, so they
+  compare with the actual rows.
 - **Joins from foreign keys.** After `JOIN`, the editor suggests the tables related to the
   ones already in the statement, each with its `ON` condition filled in and a short alias,
   and after `ON` it suggests the conditions that link the tables on either side.

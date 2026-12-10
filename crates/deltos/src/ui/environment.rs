@@ -1,8 +1,8 @@
 //! How a connection's environment shows wherever the connection is in use: a line along
-//! the top of the window, the tab of each of its tables and queries, the status bars, the
-//! connection list and the confirm bar. The tag colors come from
-//! [`ConnectionTag::color`]; Local, Development and Testing stay quiet, Staging is
-//! clear and Production is loud.
+//! the top of the window, a border around it in safe mode, the tab of each of its tables
+//! and queries, the status bars, the connection list and the confirm bar. The tag colors
+//! come from [`ConnectionTag::color`]; Local, Development and Testing stay quiet, Staging
+//! is clear and Production is loud.
 
 use deltos_settings::ConnectionTag;
 use gpui::{AnyElement, App, FontWeight, Hsla, IntoElement, SharedString, div, prelude::*, px};
@@ -62,6 +62,22 @@ pub fn strip(env: Option<&Environment>) -> Option<AnyElement> {
             .w_full()
             .h(px(height))
             .bg(c.opacity(alpha))
+            .into_any_element(),
+    )
+}
+
+/// A border around the whole window while it shows a connection in safe mode, in the
+/// tag's color, or the warning color for a connection without one. It is drawn over the
+/// window's content and takes no input.
+pub fn frame(env: Option<&Environment>, t: &Theme) -> Option<AnyElement> {
+    let env = env.filter(|e| e.is_sensitive())?;
+    let c = tag_color(env.tag).unwrap_or(t.warning);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .border_2()
+            .border_color(c.opacity(0.9))
             .into_any_element(),
     )
 }
