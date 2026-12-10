@@ -1,6 +1,7 @@
 //! Views, and the small components they share.
 
 pub mod aside;
+pub mod assist;
 pub mod color_picker;
 pub mod compare;
 pub mod completion;
@@ -24,6 +25,7 @@ pub mod panel_window;
 pub mod password;
 pub mod pending;
 pub mod plan_view;
+pub mod plugin_panel;
 pub mod query;
 pub mod references;
 pub mod save_query;
@@ -40,6 +42,7 @@ pub mod text_input;
 pub mod title_bar;
 pub mod transfer;
 pub mod tsv;
+pub mod vault_export;
 pub mod watch;
 pub mod workspace;
 pub mod workspaces;

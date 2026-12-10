@@ -31,14 +31,16 @@ pub enum Section {
     Keybindings,
     About,
     Workspace,
+    Plugins,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Workspace,
         Self::Data,
         Self::Editor,
+        Self::Plugins,
         Self::Updates,
         Self::Keybindings,
         Self::About,
@@ -53,6 +55,7 @@ impl Section {
             Self::Keybindings => "Keyboard",
             Self::About => "About",
             Self::Workspace => "Workspace",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -65,6 +68,7 @@ impl Section {
             Self::Keybindings => Icon::Terminal,
             Self::About => Icon::Logo,
             Self::Workspace => Icon::Columns,
+            Self::Plugins => Icon::Function,
         }
     }
 }
@@ -118,6 +122,11 @@ pub struct SettingsPanel {
     /// Bumped by the motion preview's Play button, which restarts its animation.
     motion_preview: usize,
     layouts: Entity<LayoutsPage>,
+    assist_endpoint: Entity<TextInput>,
+    assist_model: Entity<TextInput>,
+    /// A new API key to save; the saved one is never read back into it.
+    assist_key: Entity<TextInput>,
+    assist_key_note: Option<SharedString>,
     _subs: Vec<Subscription>,
 }
 
@@ -222,6 +231,44 @@ impl SettingsPanel {
             let u = u.clone();
             subs.push(cx.observe(&u, |_, _, cx| cx.notify()));
         }
+        let assist_endpoint = text_input(
+            "http://localhost:11434/v1",
+            Some(s.assist.endpoint.clone()),
+            cx,
+        );
+        let assist_model = text_input(
+            "llama3.1, qwen2.5-coder, gpt-4o-mini",
+            Some(s.assist.model.clone()),
+            cx,
+        );
+        let assist_key = cx.new(|cx| TextInput::new("Not needed locally", cx).masked());
+        subs.push(cx.subscribe(&assist_endpoint, |this, input, e, cx| {
+            let v = input.read(cx).text().trim().to_owned();
+            match e {
+                InputEvent::Changed => this.state.update(cx, |s, cx| {
+                    s.update_settings_quietly(cx, |s| s.assist.endpoint = v)
+                }),
+                // Enter applies it everywhere, so the Ask panel names the new one.
+                InputEvent::Submit => this.set(cx, |s| s.assist.endpoint = v),
+                InputEvent::Cancel => {}
+            }
+        }));
+        subs.push(cx.subscribe(&assist_model, |this, input, e, cx| {
+            let v = input.read(cx).text().trim().to_owned();
+            match e {
+                InputEvent::Changed => this.state.update(cx, |s, cx| {
+                    s.update_settings_quietly(cx, |s| s.assist.model = v)
+                }),
+                // Enter applies it everywhere, so the Ask panel names the new one.
+                InputEvent::Submit => this.set(cx, |s| s.assist.model = v),
+                InputEvent::Cancel => {}
+            }
+        }));
+        subs.push(cx.subscribe(&assist_key, |this, _, e, cx| {
+            if let InputEvent::Submit = e {
+                this.save_assist_key(cx);
+            }
+        }));
         let layouts = cx.new(|cx| LayoutsPage::new(state.clone(), cx));
         Self {
             layouts,
@@ -236,7 +283,45 @@ impl SettingsPanel {
             keys,
             theme_menu: false,
             motion_preview: 0,
+            assist_endpoint,
+            assist_model,
+            assist_key,
+            assist_key_note: None,
             _subs: subs,
+        }
+    }
+
+    /// Saves the typed API key in the keychain, or removes the saved one when `remove`.
+    fn keep_assist_key(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        let job = cx
+            .global::<crate::net::Net>()
+            .run_blocking(move || match key {
+                Some(k) => deltos_settings::secrets::set_assist_key(&k),
+                None => deltos_settings::secrets::delete_assist_key(),
+            });
+        let removing = self.assist_key.read(cx).text().is_empty();
+        cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|| Err("the keychain did not answer".into()));
+            this.update(cx, |this, cx| {
+                this.assist_key_note = Some(match result {
+                    Ok(()) if removing => "The saved key was removed.".into(),
+                    Ok(()) => "Saved in the system keychain.".into(),
+                    Err(e) => format!("The keychain refused it: {e}").into(),
+                });
+                this.assist_key.update(cx, |i, cx| i.clear(cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_assist_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.assist_key.read(cx).text().trim().to_owned();
+        if !key.is_empty() {
+            self.keep_assist_key(Some(key), cx);
         }
     }
 
@@ -1564,7 +1649,7 @@ impl SettingsPanel {
             ))
     }
 
-    fn editor(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    fn editor(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let e = self.state.read(cx).settings.editor.clone();
         let editor_picker = self.font_picker(FontTarget::Editor, e.font.clone(), t, cx);
         let w = cx.entity().downgrade();
@@ -1622,6 +1707,13 @@ impl SettingsPanel {
                 t,
             ))
             .child(toggle_row(
+                "Check SQL while typing",
+                Some("Underline unclosed strings and brackets, UPDATE or DELETE without WHERE, comparisons with NULL, and unknown tables and columns"),
+                ("lint", e.lint),
+                pick(|s| s.editor.lint = !s.editor.lint),
+                t,
+            ))
+            .child(toggle_row(
                 "Uppercase keywords when formatting",
                 None,
                 ("format-uppercase", e.format_uppercase),
@@ -1635,6 +1727,92 @@ impl SettingsPanel {
                 pick(|s| s.editor.clear_after_run = !s.editor.clear_after_run),
                 t,
             ))
+            .child(gap())
+            .child(self.assist_settings(t, window, cx))
+    }
+
+    fn assist_settings(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let a = self.state.read(cx).settings.assist.clone();
+        let w = cx.entity().downgrade();
+        let pick = move |f: fn(&mut Settings)| {
+            let w = w.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                w.update(cx, |this, cx| this.set(cx, f)).ok();
+            }
+        };
+        let mut g = group("Plain-language queries", t).child(toggle_row(
+            "Write queries from questions",
+            Some("Adds an Ask panel to the command palette. It sends the names, types, keys and indexes of the tables that fit the question to the model you set here, never rows, and opens the query it writes in a query tab without running it."),
+            ("assist", a.enabled),
+            pick(|s| s.assist.enabled = !s.assist.enabled),
+            t,
+        ));
+        if !a.enabled {
+            return g;
+        }
+        let wide = |input: &Entity<TextInput>, window: &Window, cx: &App| {
+            div()
+                .w(px(300.))
+                .child(field(input, t, window, cx))
+                .into_any_element()
+        };
+        g = g
+            .child(row(
+                "Endpoint",
+                Some("An OpenAI-style chat API: Ollama, llama.cpp, LM Studio, or a hosted service"),
+                wide(&self.assist_endpoint, window, cx),
+                t,
+            ))
+            .child(row("Model", None, wide(&self.assist_model, window, cx), t))
+            .child(row(
+                "API key",
+                Some("Kept in the system keychain. Sent only over https, or to this computer"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(field(&self.assist_key, t, window, cx)),
+                    )
+                    .child(
+                        button("assist-key-save", "Save", ButtonStyle::Secondary, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_assist_key(cx))),
+                    )
+                    .child(
+                        button("assist-key-remove", "Remove", ButtonStyle::Ghost, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.keep_assist_key(None, cx))),
+                    )
+                    .into_any_element(),
+                t,
+            ));
+        let note = self.assist_key_note.clone().or_else(|| {
+            a.key_origin
+                .as_ref()
+                .map(|o| format!("A key is saved for {o}.").into())
+        });
+        if let Some(note) = note {
+            g = g.child(
+                div()
+                    .py(px(4.))
+                    .text_size(t.small_size)
+                    .text_color(t.text_muted)
+                    .child(note),
+            );
+        }
+        g.child(row(
+            "Tables per question",
+            Some("The most tables described to the model. Local models do better with fewer"),
+            stepper(
+                "assist-tables",
+                format!("{}", a.max_tables),
+                pick(|s| s.assist.max_tables = s.assist.max_tables.saturating_sub(5).max(1)),
+                pick(|s| s.assist.max_tables = (s.assist.max_tables + 5).min(100)),
+                t,
+            ),
+            t,
+        ))
     }
 
     fn updates(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -1814,6 +1992,163 @@ impl SettingsPanel {
                 },
             ),
         ))
+    }
+
+    fn plugins(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        use deltos_plugins::manifest::PluginKind;
+        let Some(plugins) = cx.try_global::<crate::plugins::Plugins>() else {
+            return group("Plugins", t);
+        };
+        let enabled = self.state.read(cx).settings.plugins.clone();
+        let mut g = group("Plugins", t).child(
+            div()
+                .pb(px(10.))
+                .text_size(t.small_size)
+                .text_color(t.text_faint)
+                .child(
+                    "Plugins run in a sandbox and reach only what they list below. \
+                     A plugin stays off until it is turned on here. \
+                     Changes to the folder take effect at the next start.",
+                ),
+        );
+        if let Some(dir) = plugins.dir.clone() {
+            let open = dir.clone();
+            g = g.child(row(
+                "Folder",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(mono(dir.display().to_string(), t))
+                    .child(
+                        button("plugins-folder", "Open", ButtonStyle::Secondary, t).on_click(
+                            move |_, _, cx| {
+                                // A first visit finds no folder yet; making it is harmless.
+                                let _ = std::fs::create_dir_all(&open);
+                                cx.open_with_system(&open);
+                            },
+                        ),
+                    )
+                    .into_any_element(),
+                t,
+            ));
+        }
+        if plugins.installed.is_empty() && plugins.broken.is_empty() {
+            g = g.child(
+                div()
+                    .py(px(14.))
+                    .text_size(t.ui_size)
+                    .text_color(t.text_muted)
+                    .child("No plugins installed."),
+            );
+        }
+        for (ix, p) in plugins.installed.iter().enumerate() {
+            let m = p.manifest.clone();
+            let on = crate::plugins::is_on(&enabled, p);
+            let kind = match m.kind {
+                PluginKind::Panel => "Panel",
+                PluginKind::Driver => "Driver",
+            };
+            let mut reach = m.describe();
+            if reach.is_empty() {
+                reach.push("Nothing outside its sandbox".into());
+            }
+            let pending = (m.kind == PluginKind::Driver)
+                .then_some("Driver plugins can be turned on, but their connections are not offered yet in this version.");
+            let (id, grants) = (m.id.clone(), crate::plugins::asks(p));
+            let w = cx.entity().downgrade();
+            g = g.child(
+                div()
+                    .py(px(10.))
+                    .flex()
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(t.grid_line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(t.ui_size)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .child(m.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.small_size)
+                                            .text_color(t.text_faint)
+                                            .child(format!("{kind} · {} · {}", m.version, m.id)),
+                                    ),
+                            )
+                            .when(!m.description.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(t.small_size)
+                                        .text_color(t.text_muted)
+                                        .child(m.description.clone()),
+                                )
+                            })
+                            .children(pending.map(|n| {
+                                div().text_size(t.small_size).text_color(t.warning).child(n)
+                            }))
+                            .children(reach.into_iter().map(|r| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(t.small_size)
+                                    .text_color(t.text_faint)
+                                    .child(icon(Icon::Lock).size(px(10.)))
+                                    .child(r)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(switch(("plugin", ix), on, t).on_click(move |_, _, cx| {
+                                let (id, grants) = (id.clone(), grants.clone());
+                                w.update(cx, |this, cx| {
+                                    this.set(cx, |s| s.plugins.set(&id, !on, grants))
+                                })
+                                .ok();
+                            })),
+                    ),
+            );
+        }
+        for b in &plugins.broken {
+            let name = b.dir.file_name().map_or_else(
+                || b.dir.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            g = g.child(
+                div()
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .border_b_1()
+                    .border_color(t.grid_line)
+                    .child(div().text_size(t.ui_size).text_color(t.text).child(name))
+                    .child(
+                        div()
+                            .text_size(t.small_size)
+                            .text_color(t.danger)
+                            .child(format!("Not loaded: {}", b.error)),
+                    ),
+            );
+        }
+        g
     }
 
     fn about(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -2111,11 +2446,12 @@ impl Render for SettingsPanel {
         let body = match self.section {
             Section::Appearance => self.appearance(&t, window, cx),
             Section::Data => self.data(&t, cx),
-            Section::Editor => self.editor(&t, cx),
+            Section::Editor => self.editor(&t, window, cx),
             Section::Updates => self.updates(&t, cx),
             Section::Keybindings => self.keybindings(&t, window, cx),
             Section::About => self.about(&t, cx),
             Section::Workspace => div().child(self.layouts.clone()),
+            Section::Plugins => self.plugins(&t, cx),
         };
         div().size_full().flex().bg(t.surface).child(nav).child(
             div()

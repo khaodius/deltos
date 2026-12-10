@@ -15,6 +15,7 @@ use crate::ui::environment;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::import::{ImportEvent, ImportView};
 use crate::ui::text_input::{InputEvent, TextInput};
+use crate::ui::vault_export::{VaultExportEvent, VaultExportView};
 use crate::ui::{
     ButtonStyle, MenuItem, Tooltip, button, caption, dot, empty_state, field, icon_button, menu,
     segmented, switch,
@@ -99,6 +100,8 @@ pub struct ConnectionsPanel {
     host_len: usize,
     /// Connections from other tools, shown instead of the form while it is open.
     import: Option<(Entity<ImportView>, Subscription)>,
+    /// The encrypted export pane, in place of the form.
+    export: Option<(Entity<VaultExportView>, Subscription)>,
     _subs: Vec<Subscription>,
 }
 
@@ -236,6 +239,7 @@ impl ConnectionsPanel {
             url_len: 0,
             host_len: 0,
             import: None,
+            export: None,
             _subs: subs,
         };
         if this.state.read(cx).settings.connections.is_empty() {
@@ -401,6 +405,7 @@ impl ConnectionsPanel {
     /// Fills the form from a saved connection, or empties it for a new one.
     fn select(&mut self, selected: Option<Selected>, cx: &mut Context<Self>) {
         self.import = None;
+        self.export = None;
         let saved = match &selected {
             Some(Selected::Saved(id)) => self.state.read(cx).saved_or_unsaved(id).cloned(),
             _ => None,
@@ -675,7 +680,28 @@ impl ConnectionsPanel {
         });
         self.menu = None;
         self.selected = None;
+        self.export = None;
         self.import = Some((view, sub));
+        cx.notify();
+    }
+
+    /// Shows the pane that exports connections to an encrypted file.
+    fn open_export(&mut self, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| VaultExportView::new(&self.state, cx));
+        let sub = cx.subscribe(&view, |this, _, e: &VaultExportEvent, cx| match e {
+            VaultExportEvent::Close { wrote } => {
+                let wrote = wrote.clone();
+                this.select(None, cx);
+                if let Some(path) = wrote {
+                    this.notice = Some(format!("Exported to {}.", path.display()).into());
+                }
+                cx.notify();
+            }
+        });
+        self.menu = None;
+        self.selected = None;
+        self.import = None;
+        self.export = Some((view, sub));
         cx.notify();
     }
 
@@ -1167,6 +1193,9 @@ impl ConnectionsPanel {
 
     fn form(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some((view, _)) = &self.import {
+            return view.clone().into_any_element();
+        }
+        if let Some((view, _)) = &self.export {
             return view.clone().into_any_element();
         }
         let Some(selected) = self.selected.clone() else {
@@ -1834,7 +1863,7 @@ impl Render for ConnectionsPanel {
         let form = self.form(&t, window, cx);
         let mut more = div().relative().child(
             icon_button("conn-more", Icon::More, &t)
-                .tooltip(|_, cx| Tooltip::view("Import connections", cx))
+                .tooltip(|_, cx| Tooltip::view("Import and export connections", cx))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = Some(OpenMenu::More);
                     cx.notify();
@@ -1842,7 +1871,7 @@ impl Render for ConnectionsPanel {
         );
         if self.menu == Some(OpenMenu::More) {
             let weak = cx.entity().downgrade();
-            let (w1, w2, close) = (weak.clone(), weak.clone(), weak);
+            let (w1, w2, w3, close) = (weak.clone(), weak.clone(), weak.clone(), weak);
             more = more.child(menu(
                 "conn-more-menu",
                 vec![
@@ -1854,6 +1883,10 @@ impl Render for ConnectionsPanel {
                     ),
                     MenuItem::new("Import a file…", move |_, cx| {
                         w2.update(cx, |this, cx| this.open_import(false, cx)).ok();
+                    }),
+                    MenuItem::separator(),
+                    MenuItem::new("Export to an encrypted file…", move |_, cx| {
+                        w3.update(cx, |this, cx| this.open_export(cx)).ok();
                     }),
                 ],
                 240.,

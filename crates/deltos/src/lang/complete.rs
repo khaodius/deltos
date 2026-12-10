@@ -21,6 +21,8 @@ pub enum ItemKind {
     Method,
     /// A saved query, which replaces what was typed with its text.
     Snippet,
+    /// A table to join together with the condition that joins it, from a foreign key.
+    Join,
 }
 
 /// One entry of the popup.
@@ -65,6 +67,9 @@ pub struct TableRef {
     pub schema: Option<String>,
     pub name: String,
     pub alias: Option<String>,
+    /// How the statement refers to it elsewhere, exactly as written: the alias, or else
+    /// the last part of the name, with any quotes.
+    pub written: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +83,9 @@ pub enum Want {
     Member { qualifier: Vec<String> },
     /// Anywhere else: the statement's columns, keywords and functions.
     General,
+    /// Right after the `ON` of a join: what [`Want::General`] offers, led by the
+    /// conditions the foreign keys between the joined tables give.
+    JoinCondition,
     /// After `db.` in the MongoDB shell.
     Collections,
     /// After `db.name.`.
@@ -94,6 +102,12 @@ pub struct Analysis {
     pub want: Want,
     /// Every table the statement names, with its alias.
     pub tables: Vec<TableRef>,
+    /// Tables are wanted right after a `JOIN`, so a table joined along a foreign key,
+    /// with its condition, fits too.
+    pub joining: bool,
+    /// How many of [`Analysis::tables`] come before the cursor: those a join at the
+    /// cursor can refer to.
+    pub tables_before: usize,
 }
 
 impl Analysis {
@@ -102,6 +116,8 @@ impl Analysis {
             prefix: cursor..cursor,
             want: Want::Nothing,
             tables: Vec::new(),
+            joining: false,
+            tables_before: 0,
         }
     }
 }
@@ -174,7 +190,9 @@ pub fn analyze_sql(text: &str, cursor: usize, dialect: Dialect) -> Analysis {
         .copied()
         .filter(|t| t.range.end <= prefix.start)
         .collect();
-    let tables = table_refs(text, &code, &prefix);
+    let spans = table_spans(text, &code, &prefix);
+    let tables_before = spans.iter().filter(|s| s.range.end <= prefix.start).count();
+    let tables: Vec<TableRef> = spans.into_iter().map(|s| s.table).collect();
     let word = |t: &Token| t.text(text).to_ascii_lowercase();
 
     // `name.` right before the word: a member of a table, alias or schema.
@@ -204,23 +222,32 @@ pub fn analyze_sql(text: &str, cursor: usize, dialect: Dialect) -> Analysis {
             prefix,
             want: Want::Member { qualifier },
             tables,
+            joining: false,
+            tables_before: 0,
         };
     }
 
+    let last = before
+        .last()
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| word(t));
     let want = match before.last() {
         Some(t) if t.kind == Kind::Word && TABLE_WORDS.contains(&word(t).as_str()) => Want::Tables,
         Some(t) if t.text(text) == "," && clause_of(text, &before) == Some("from") => Want::Tables,
+        _ if last.as_deref() == Some("on") && tables_before > 1 => Want::JoinCondition,
         _ => Want::General,
     };
     Analysis {
         prefix,
+        joining: want == Want::Tables && last.as_deref() == Some("join"),
         want,
         tables,
+        tables_before,
     }
 }
 
 /// The nearest clause keyword before the end of `before`, at the same bracket depth.
-fn clause_of(text: &str, before: &[&Token]) -> Option<&'static str> {
+pub(crate) fn clause_of(text: &str, before: &[&Token]) -> Option<&'static str> {
     const CLAUSES: &[&str] = &[
         "select",
         "from",
@@ -256,27 +283,89 @@ fn clause_of(text: &str, before: &[&Token]) -> Option<&'static str> {
     None
 }
 
-/// Every table reference in the statement: the names after `FROM` (and its commas),
-/// `JOIN`, `UPDATE` and `INTO`, each with the alias that follows it. The word being
-/// typed is left out, since it is not a name yet.
-fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRef> {
+/// A table reference with where it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSpan {
+    pub table: TableRef,
+    /// The name with its schema, without the alias.
+    pub range: Range<usize>,
+    /// The word that introduced it: `from`, `join`, `into` or `update`.
+    pub after: &'static str,
+    /// Followed by `(` after `FROM` or `JOIN`: a function that returns rows, not a table.
+    pub call: bool,
+}
+
+/// Every table reference in the statement, with where each is written: the names after
+/// `FROM` (and its commas), `JOIN`, `UPDATE` and `INTO`, each with the alias that follows
+/// it. The word being typed (`typing`) is left out, since it is not a name yet.
+pub fn table_spans(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableSpan> {
     let mut out = Vec::new();
     let lower = |t: &Token| t.text(text).to_ascii_lowercase();
     let is_name = |t: &Token| {
         matches!(t.kind, Kind::Word | Kind::Quoted)
             && !(t.range.start == typing.start && !typing.is_empty())
     };
+    // For each token, whether every bracket around it opens a subquery: `FROM` in
+    // `EXTRACT(YEAR FROM d)` or `TRIM(x FROM y)` is not a table's.
+    let mut in_query = Vec::with_capacity(code.len());
+    let mut stack: Vec<bool> = Vec::new();
+    for (k, t) in code.iter().enumerate() {
+        in_query.push(stack.iter().all(|q| *q));
+        match t.text(text) {
+            "(" => {
+                let next = code.get(k + 1).map(|n| lower(n));
+                stack.push(matches!(
+                    next.as_deref(),
+                    Some("select" | "with" | "values" | "table")
+                ));
+            }
+            ")" => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut inserting = false;
     let mut i = 0;
     while i < code.len() {
         let w = lower(code[i]);
-        let trigger = code[i].kind == Kind::Word && TABLE_WORDS[..4].contains(&w.as_str());
+        let previous = i.checked_sub(1).map(|p| lower(code[p]));
+        if matches!(w.as_str(), "insert" | "replace" | "merge") {
+            inserting = true;
+        }
+        let after = match TABLE_WORDS[..4].iter().find(|t| **t == w) {
+            Some(t) if code[i].kind == Kind::Word => *t,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let skip = match after {
+            // `IS DISTINCT FROM`, and FROM inside a function's brackets.
+            "from" => previous.as_deref() == Some("distinct") || !in_query[i],
+            // `FOR UPDATE`, `FOR NO KEY UPDATE`, `ON DUPLICATE KEY UPDATE`, `ON UPDATE`.
+            "update" => matches!(previous.as_deref(), Some("for" | "key" | "on")),
+            // Only INSERT, REPLACE and MERGE write into a table; `SELECT ... INTO`,
+            // `FETCH ... INTO` and `LOAD DATA ... INTO TABLE` do not name one to read.
+            "into" => !inserting,
+            _ => false,
+        };
         i += 1;
-        if !trigger {
+        if skip {
             continue;
+        }
+        // `FROM ONLY t` in PostgreSQL.
+        if after == "from"
+            && code.get(i).is_some_and(|t| lower(t) == "only")
+            && code.get(i + 1).is_some_and(|t| is_name(t))
+        {
+            i += 1;
         }
         loop {
             // A name: parts joined by dots.
             let mut parts = Vec::new();
+            let mut range: Option<Range<usize>> = None;
+            let mut last_written = "";
             while i < code.len() && is_name(code[i]) {
                 if code[i].kind == Kind::Word
                     && parts.is_empty()
@@ -285,6 +374,9 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
                     break;
                 }
                 parts.push(lex::unquote(code[i].text(text)));
+                last_written = code[i].text(text);
+                let r = code[i].range.clone();
+                range = Some(range.map_or(r.clone(), |p| p.start..r.end));
                 i += 1;
                 if i < code.len() && code[i].text(text) == "." {
                     i += 1;
@@ -292,10 +384,15 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
                     break;
                 }
             }
-            let Some(name) = parts.pop() else { break };
+            let (Some(name), Some(range)) = (parts.pop(), range) else {
+                break;
+            };
             let schema = parts.pop();
+            let call = matches!(after, "from" | "join")
+                && code.get(i).is_some_and(|t| t.text(text) == "(");
             // An alias, with or without AS.
             let mut alias = None;
+            let mut written = last_written.to_owned();
             if i < code.len() && lower(code[i]) == "as" {
                 i += 1;
             }
@@ -305,14 +402,21 @@ fn table_refs(text: &str, code: &[&Token], typing: &Range<usize>) -> Vec<TableRe
                 && code.get(i + 1).is_none_or(|n| n.text(text) != "(")
             {
                 alias = Some(lex::unquote(code[i].text(text)));
+                written = code[i].text(text).to_owned();
                 i += 1;
             }
-            out.push(TableRef {
-                schema,
-                name,
-                alias,
+            out.push(TableSpan {
+                table: TableRef {
+                    schema,
+                    name,
+                    alias,
+                    written,
+                },
+                range,
+                after,
+                call,
             });
-            if w == "from" && i < code.len() && code[i].text(text) == "," {
+            if after == "from" && i < code.len() && code[i].text(text) == "," {
                 i += 1;
                 continue;
             }
@@ -365,6 +469,8 @@ pub fn analyze_mongo(text: &str, cursor: usize) -> Analysis {
             prefix,
             want: Want::Nothing,
             tables: Vec::new(),
+            joining: false,
+            tables_before: 0,
         };
     };
     let before = before.trim_end();
@@ -406,6 +512,8 @@ pub fn analyze_mongo(text: &str, cursor: usize) -> Analysis {
         prefix,
         want,
         tables: Vec::new(),
+        joining: false,
+        tables_before: 0,
     }
 }
 
@@ -891,12 +999,14 @@ mod tests {
                 TableRef {
                     schema: Some("public".into()),
                     name: "orders".into(),
-                    alias: Some("o".into())
+                    alias: Some("o".into()),
+                    written: "o".into(),
                 },
                 TableRef {
                     schema: None,
                     name: "users".into(),
-                    alias: Some("u".into())
+                    alias: Some("u".into()),
+                    written: "u".into(),
                 },
             ]
         );
@@ -921,6 +1031,45 @@ mod tests {
             }
         );
         assert_eq!(a.tables[0].name, "My Table");
+    }
+
+    #[test]
+    fn joins_and_their_conditions() {
+        let (a, _) = sql("select * from orders o join |");
+        assert!(a.joining);
+        let (a, _) = sql("select * from orders o left join us|");
+        assert!(a.joining);
+        let (a, _) = sql("select * from |");
+        assert!(!a.joining);
+        let (a, _) = sql("select * from orders o join users u on |");
+        assert_eq!(a.want, Want::JoinCondition);
+        assert_eq!(a.tables.len(), 2);
+        // Only the tables before the cursor count.
+        let (a, _) = sql("select * from a join b on | join c on c.id = b.id");
+        assert_eq!(a.want, Want::JoinCondition);
+        assert_eq!((a.tables_before, a.tables.len()), (2, 3));
+        // ON with a single table is not a join condition.
+        let (a, _) = sql("select * from orders on |");
+        assert_eq!(a.want, Want::General);
+    }
+
+    #[test]
+    fn spans_mark_calls_and_place_names() {
+        let text = "select * from public.orders o, generate_series(1, 2) g join users on true";
+        let tokens = lex::tokens(text, Dialect::Postgres);
+        let code: Vec<&Token> = tokens.iter().filter(|t| t.is_code()).collect();
+        let spans = table_spans(text, &code, &(0..0));
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&text[spans[0].range.clone()], "public.orders");
+        assert!(!spans[0].call);
+        assert!(spans[1].call);
+        assert_eq!(spans[2].after, "join");
+        assert_eq!(&text[spans[2].range.clone()], "users");
+        // A column list after INTO is not a call.
+        let text = "insert into t (a) values (1)";
+        let tokens = lex::tokens(text, Dialect::Postgres);
+        let code: Vec<&Token> = tokens.iter().filter(|t| t.is_code()).collect();
+        assert!(!table_spans(text, &code, &(0..0))[0].call);
     }
 
     #[test]

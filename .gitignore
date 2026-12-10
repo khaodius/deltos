@@ -1,6 +1,7 @@
 # Build output
 /target/
 /dist/
+/examples/plugins/*/target/
 
 # Editors and OS files
 .vscode/

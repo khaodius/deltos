@@ -19,6 +19,7 @@ mod layout;
 mod presets;
 pub mod secrets;
 mod theme_file;
+pub mod vault;
 mod workspaces;
 
 pub use graph::{GRAPH_VIEWS_KEPT, GraphMemory, GraphPlace};
@@ -59,6 +60,65 @@ pub struct Settings {
     pub workspaces: Vec<SavedWorkspace>,
     /// Where the graph view looked last.
     pub graph: GraphMemory,
+    pub plugins: Plugins,
+    pub assist: Assist,
+}
+
+/// Writing queries from questions in plain language. Off until turned on; the model is
+/// the person's own, local or hosted. The API key lives in the keychain, not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Assist {
+    pub enabled: bool,
+    /// An OpenAI-style chat API base, such as Ollama's `http://localhost:11434/v1`.
+    pub endpoint: String,
+    pub model: String,
+    /// Most tables described to the model for one question.
+    pub max_tables: u32,
+    /// The endpoint origin the saved API key was saved for. The key goes nowhere else.
+    pub key_origin: Option<String>,
+}
+
+impl Default for Assist {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "http://localhost:11434/v1".into(),
+            model: String::new(),
+            max_tables: 25,
+            key_origin: None,
+        }
+    }
+}
+
+/// Installed plugins are off until enabled here.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Plugins {
+    /// The plugins the person turned on, each with the permissions it asked for at the
+    /// time. A plugin that later asks for more is off until it is turned on again.
+    pub enabled: BTreeMap<String, Vec<String>>,
+}
+
+/// Most plugins the settings remember as on.
+const MAX_ENABLED_PLUGINS: usize = 256;
+
+impl Plugins {
+    /// Whether `id` is on and was granted everything in `asks`.
+    pub fn is_enabled(&self, id: &str, asks: &[String]) -> bool {
+        self.enabled
+            .get(id)
+            .is_some_and(|granted| asks.iter().all(|a| granted.contains(a)))
+    }
+
+    /// Turns `id` on with `asks` granted, or off.
+    pub fn set(&mut self, id: &str, on: bool, asks: Vec<String>) {
+        if on {
+            self.enabled.insert(id.to_owned(), asks);
+        } else {
+            self.enabled.remove(id);
+        }
+    }
 }
 
 /// 2: Obsidian replaced Graphite as the default dark palette.
@@ -80,6 +140,8 @@ impl Default for Settings {
             layout_presets: Vec::new(),
             workspaces: Vec::new(),
             graph: GraphMemory::default(),
+            plugins: Plugins::default(),
+            assist: Assist::default(),
         }
     }
 }
@@ -541,6 +603,10 @@ pub struct Editor {
     pub highlight: bool,
     /// Offers tables, columns and keywords in a popup while typing.
     pub autocomplete: bool,
+    /// Underlines likely mistakes in SQL while typing: unclosed strings and brackets,
+    /// `UPDATE` or `DELETE` without `WHERE`, comparisons with `NULL`, and tables and
+    /// columns the connection does not have.
+    pub lint: bool,
     /// Format SQL writes keywords in uppercase.
     pub format_uppercase: bool,
     /// Empties the editor once everything it ran has succeeded. A run that fails keeps
@@ -558,6 +624,7 @@ impl Default for Editor {
             wrap: false,
             highlight: true,
             autocomplete: true,
+            lint: true,
             format_uppercase: true,
             clear_after_run: true,
         }
@@ -840,6 +907,15 @@ impl Settings {
         if !a.dark_palette.is_dark() {
             a.dark_palette = d.dark_palette;
         }
+        self.assist.max_tables = self.assist.max_tables.clamp(1, 100);
+        for s in [&mut self.assist.endpoint, &mut self.assist.model] {
+            if s.len() > 2048 {
+                *s = String::new();
+            }
+        }
+        while self.plugins.enabled.len() > MAX_ENABLED_PLUGINS {
+            self.plugins.enabled.pop_last();
+        }
         a.zebra_color = a.zebra_color.map(|c| c & 0xFF_FFFF);
         a.light_text = a.light_text.map(|c| c & 0xFF_FFFF);
         a.dark_text = a.dark_text.map(|c| c & 0xFF_FFFF);
@@ -877,7 +953,8 @@ impl Settings {
         // Connections need an id that is unique, since the keychain is keyed by it.
         let mut seen: Vec<String> = Vec::new();
         for (n, c) in self.connections.iter_mut().enumerate() {
-            if c.id.trim().is_empty() || seen.contains(&c.id) {
+            // `#` marks the keychain's own entries (an SSH secret, the model API key).
+            if c.id.trim().is_empty() || c.id.contains('#') || seen.contains(&c.id) {
                 c.id = format!("conn-{n}-{}", seen.len());
             }
             seen.push(c.id.clone());
@@ -1003,6 +1080,11 @@ impl Paths {
 
     pub fn themes(&self) -> PathBuf {
         self.config_dir.join("themes")
+    }
+
+    /// Installed plugins, a folder each.
+    pub fn plugins(&self) -> PathBuf {
+        self.config_dir.join("plugins")
     }
 
     pub fn crash_log(&self) -> PathBuf {

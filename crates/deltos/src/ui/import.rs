@@ -4,18 +4,20 @@
 //! but left out.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use deltos_settings::SavedConnection;
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, IntoElement, Render, SharedString,
-    Window, div, prelude::*, px,
+    Subscription, Window, div, prelude::*, px,
 };
 
-use crate::import::{self, Found, Imported, Source};
+use crate::import::{self, Found, Imported};
 use crate::state::AppState;
 use crate::theme::{Theme, theme};
 use crate::ui::icons::{Icon, icon};
-use crate::ui::{ButtonStyle, button, caption, environment};
+use crate::ui::text_input::{InputEvent, TextInput};
+use crate::ui::{ButtonStyle, button, caption, environment, field};
 
 pub enum ImportEvent {
     /// The person is done; `added` connections were saved.
@@ -23,9 +25,26 @@ pub enum ImportEvent {
 }
 
 struct Group {
-    source: Source,
+    label: &'static str,
     path: PathBuf,
     error: Option<String>,
+    /// A Deltos connection file waiting for its passphrase.
+    locked: Option<Locked>,
+}
+
+struct Locked {
+    bytes: Arc<Vec<u8>>,
+    passphrase: Entity<TextInput>,
+    opening: bool,
+    error: Option<SharedString>,
+    _submit: Subscription,
+}
+
+/// What a picked file turned out to be.
+enum Picked {
+    Found(Found),
+    Vault(PathBuf, Result<Vec<u8>, String>),
+    Unknown(PathBuf),
 }
 
 struct Row {
@@ -95,9 +114,14 @@ impl ImportView {
                 cx.background_executor().spawn(async move {
                     paths
                         .into_iter()
-                        .map(|p| match import::detect(&p) {
-                            Some(source) => Ok(import::read(source, &p)),
-                            None => Err(p),
+                        .map(|p| {
+                            if let Some(bytes) = import::read_vault(&p) {
+                                return Picked::Vault(p, bytes);
+                            }
+                            match import::detect(&p) {
+                                Some(source) => Picked::Found(import::read(source, &p)),
+                                None => Picked::Unknown(p),
+                            }
                         })
                         .collect::<Vec<_>>()
                 })
@@ -109,11 +133,12 @@ impl ImportView {
                 this.error = None;
                 for r in results {
                     match r {
-                        Ok(found) => this.add_found(found, cx),
-                        Err(path) => {
+                        Picked::Found(found) => this.add_found(found, cx),
+                        Picked::Vault(path, bytes) => this.add_vault(path, bytes, cx),
+                        Picked::Unknown(path) => {
                             this.error = Some(
                                 format!(
-                                    "{} is not a DBeaver, JetBrains or TablePlus connection file.",
+                                    "{} is not a Deltos, DBeaver, JetBrains or TablePlus connection file.",
                                     path.display()
                                 )
                                 .into(),
@@ -138,34 +163,159 @@ impl ImportView {
             Err(e) => (Vec::new(), Some(e)),
         };
         self.groups.push(Group {
-            source: found.source,
+            label: found.source.label(),
             path: found.path,
             error,
+            locked: None,
         });
+        self.add_rows(group, imported, true, cx);
+    }
+
+    /// Lists a Deltos connection file, locked until its passphrase is typed.
+    fn add_vault(&mut self, path: PathBuf, bytes: Result<Vec<u8>, String>, cx: &mut Context<Self>) {
+        if self.groups.iter().any(|g| g.path == path) {
+            return;
+        }
+        let group = self.groups.len();
+        let (locked, error) = match bytes {
+            Ok(bytes) => {
+                let passphrase = cx.new(|cx| TextInput::new("Passphrase", cx).masked());
+                let submit = cx.subscribe(&passphrase, move |this, _, e: &InputEvent, cx| {
+                    if let InputEvent::Submit = e {
+                        this.unlock(group, cx);
+                    }
+                });
+                (
+                    Some(Locked {
+                        bytes: Arc::new(bytes),
+                        passphrase,
+                        opening: false,
+                        error: None,
+                        _submit: submit,
+                    }),
+                    None,
+                )
+            }
+            Err(e) => (None, Some(e)),
+        };
+        self.groups.push(Group {
+            label: "Deltos (encrypted)",
+            path,
+            error,
+            locked,
+        });
+        cx.notify();
+    }
+
+    /// Opens the locked file of group `g` with the passphrase typed for it.
+    fn unlock(&mut self, g: usize, cx: &mut Context<Self>) {
+        let Some(locked) = self.groups.get_mut(g).and_then(|g| g.locked.as_mut()) else {
+            return;
+        };
+        if locked.opening {
+            return;
+        }
+        // One file at a time: each takes a moment and much memory to open.
+        let busy = self
+            .groups
+            .iter()
+            .any(|g| g.locked.as_ref().is_some_and(|l| l.opening));
+        let Some(locked) = self.groups.get_mut(g).and_then(|g| g.locked.as_mut()) else {
+            return;
+        };
+        if busy {
+            locked.error = Some("Another file is being opened.".into());
+            cx.notify();
+            return;
+        }
+        let passphrase = zeroize::Zeroizing::new(locked.passphrase.read(cx).text().to_owned());
+        if passphrase.is_empty() {
+            return;
+        }
+        locked.opening = true;
+        locked.error = None;
+        let bytes = locked.bytes.clone();
+        // The key derivation takes a moment and much memory: never on the UI thread.
+        let job = cx.background_executor().spawn(async move {
+            deltos_settings::vault::open(&bytes, &passphrase).map(|e| import::from_vault(&e))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                let Some(group) = this.groups.get_mut(g) else {
+                    return;
+                };
+                match result {
+                    Ok(imported) => {
+                        group.locked = None;
+                        this.add_rows(g, imported, false, cx);
+                    }
+                    Err(e) => {
+                        if let Some(locked) = group.locked.as_mut() {
+                            locked.opening = false;
+                            locked.error = Some(capitalize(&e.to_string()).into());
+                            locked
+                                .passphrase
+                                .update(cx, |p, cx| p.select_everything(cx));
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Lists `imported` under `group`. With `strict`, a connection to a server already
+    /// saved or listed cannot be picked; a Deltos file's connections may be, since two of
+    /// them can differ only in settings or carry a password the saved one lacks, so they
+    /// start unticked with a note instead.
+    fn add_rows(
+        &mut self,
+        group: usize,
+        imported: Vec<Imported>,
+        strict: bool,
+        cx: &mut Context<Self>,
+    ) {
         let saved = self.state.read(cx).settings.connections.clone();
-        for imported in imported {
-            let listed: Vec<SavedConnection> = self
-                .rows
-                .iter()
-                .filter(|r| r.skip.is_none())
-                .map(|r| r.imported.saved.clone())
-                .collect();
-            let skip = if let Some(why) = &imported.unsupported {
-                Some(why.clone())
-            } else if import::is_duplicate(&imported.saved, &saved) {
-                Some("Already saved".to_owned())
+        let mut listed: Vec<SavedConnection> = self
+            .rows
+            .iter()
+            .filter(|r| r.skip.is_none())
+            .map(|r| r.imported.saved.clone())
+            .collect();
+        for mut imported in imported {
+            let same = if import::is_duplicate(&imported.saved, &saved) {
+                Some("Already saved")
             } else if import::is_duplicate(&imported.saved, &listed) {
-                Some("Listed above".to_owned())
+                Some("Listed above")
             } else {
                 None
             };
+            let (skip, checked) = match (&imported.unsupported, same) {
+                (Some(why), _) => (Some(why.clone()), false),
+                (None, Some(why)) if strict => (Some(why.to_owned()), false),
+                (None, Some(why)) => {
+                    imported
+                        .notes
+                        .push(format!("{why}: adding it makes a second connection"));
+                    (None, false)
+                }
+                (None, None) => (None, true),
+            };
+            if skip.is_none() {
+                listed.push(imported.saved.clone());
+            }
             self.rows.push(Row {
                 group,
                 imported,
-                checked: skip.is_none(),
+                checked,
                 skip,
             });
         }
+        cx.notify();
     }
 
     fn add(&mut self, cx: &mut Context<Self>) {
@@ -311,8 +461,72 @@ fn describe(c: &SavedConnection) -> String {
     out
 }
 
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+impl ImportView {
+    /// The passphrase row of a locked Deltos connection file.
+    fn locked(
+        &self,
+        g: usize,
+        locked: &Locked,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .px(px(10.))
+            .pt(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(field(&locked.passphrase, t, window, cx)),
+                    )
+                    .child(
+                        button(
+                            ("import-unlock", g),
+                            if locked.opening { "Opening…" } else { "Open" },
+                            ButtonStyle::Secondary,
+                            t,
+                        )
+                        .when(!locked.opening, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| this.unlock(g, cx)))
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.small_size)
+                    .text_color(if locked.error.is_some() {
+                        t.danger
+                    } else {
+                        t.text_faint
+                    })
+                    .whitespace_normal()
+                    .child(locked.error.clone().unwrap_or_else(|| {
+                        "Encrypted. Its passwords go to this computer's keychain when added.".into()
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for ImportView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let picked = self
             .rows
@@ -328,7 +542,7 @@ impl Render for ImportView {
                     .flex()
                     .items_baseline()
                     .gap(px(8.))
-                    .child(caption(group.source.label(), &t))
+                    .child(caption(group.label, &t))
                     .child(
                         div()
                             .min_w_0()
@@ -356,7 +570,10 @@ impl Render for ImportView {
                 .enumerate()
                 .filter(|(_, r)| r.group == g)
                 .collect();
-            if rows.is_empty() && group.error.is_none() {
+            if let Some(locked) = &group.locked {
+                section = section.child(self.locked(g, locked, &t, window, cx));
+            }
+            if rows.is_empty() && group.error.is_none() && group.locked.is_none() {
                 section = section.child(
                     div()
                         .px(px(10.))
@@ -396,7 +613,7 @@ impl Render for ImportView {
                             .text_size(t.small_size)
                             .text_color(t.text_muted)
                             .whitespace_normal()
-                            .child("From DBeaver, DataGrip and the other JetBrains IDEs, and TablePlus. Passwords stay where they are; Deltos asks for each one the first time it connects."),
+                            .child("From DBeaver, DataGrip and the other JetBrains IDEs, and TablePlus, whose passwords stay where they are: Deltos asks for each one the first time it connects. An encrypted Deltos connection file brings its passwords along."),
                     )
                     .when(self.scanning, |el| {
                         el.child(

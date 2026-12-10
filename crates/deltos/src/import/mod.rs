@@ -128,6 +128,64 @@ pub fn detect(path: &Path) -> Option<Source> {
     }
 }
 
+/// The bytes of `path` when it is a Deltos connection file (by its suffix or its first
+/// bytes), `None` when it is something else.
+pub fn read_vault(path: &Path) -> Option<Result<Vec<u8>, String>> {
+    use std::io::Read;
+
+    use deltos_settings::vault;
+    let named = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(vault::EXTENSION));
+    let fail = |e: String| named.then_some(Err(e));
+    // Opened once, and only a regular file: a pipe or a device reports no size.
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("could not read {}: {e}", path.display())),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return fail(format!("{} is not a file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = file
+        .take(vault::MAX_FILE as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        return fail(format!("could not read {}: {e}", path.display()));
+    }
+    if bytes.len() > vault::MAX_FILE {
+        return fail(format!("{} is too large", path.display()));
+    }
+    (named || vault::is_vault(&bytes)).then_some(Ok(bytes))
+}
+
+/// The connections of an opened Deltos connection file, with their passwords filled in
+/// so adding them puts the passwords in this computer's keychain.
+pub fn from_vault(entries: &[deltos_settings::vault::VaultEntry]) -> Vec<Imported> {
+    entries
+        .iter()
+        .map(|e| {
+            let mut saved = e.connection.clone();
+            saved.id = String::new();
+            saved.config.password = e.password.clone();
+            saved.config.ssh.secret = e.ssh_secret.clone();
+            let mut notes = Vec::new();
+            if !saved.save_password && (e.password.is_some() || e.ssh_secret.is_some()) {
+                saved.save_password = true;
+            }
+            if e.password.is_none() && e.ssh_secret.is_none() {
+                notes.push("No password in the file".to_owned());
+            }
+            Imported {
+                saved,
+                folder: None,
+                unsupported: None,
+                notes,
+            }
+        })
+        .collect()
+}
+
 /// Every connection file of the tools above in their usual places on this computer.
 pub fn scan() -> Vec<Found> {
     known_locations(&|key| std::env::var_os(key).map(PathBuf::from))
@@ -362,6 +420,58 @@ pub fn is_duplicate(a: &SavedConnection, existing: &[SavedConnection]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_deltos_connection_files() {
+        use deltos_settings::vault::{self, VaultEntry};
+        let dir = std::env::temp_dir().join(format!("deltos-vault-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut connection = SavedConnection {
+            id: "old-id".into(),
+            name: "prod".into(),
+            save_password: false,
+            ..SavedConnection::default()
+        };
+        connection.config.host = "db".into();
+        let entries = vec![
+            VaultEntry {
+                connection: connection.clone(),
+                password: Some("pw".into()),
+                ssh_secret: Some("key".into()),
+            },
+            VaultEntry {
+                connection,
+                password: None,
+                ssh_secret: None,
+            },
+        ];
+        let text = vault::seal(&entries, "correct horse").unwrap();
+        // Found by its content under any name, and by its suffix.
+        let any = dir.join("backup.json");
+        std::fs::write(&any, &text).unwrap();
+        assert!(read_vault(&any).unwrap().is_ok());
+        let named = dir.join("x.deltosvault");
+        std::fs::write(&named, b"not json").unwrap();
+        assert!(read_vault(&named).unwrap().is_ok());
+        let other = dir.join("data-sources.json");
+        std::fs::write(&other, b"{\"connections\": {}}").unwrap();
+        assert!(read_vault(&other).is_none());
+        assert!(read_vault(&dir.join("missing.json")).is_none());
+
+        let opened = vault::open(text.as_bytes(), "correct horse").unwrap();
+        let imported = from_vault(&opened);
+        assert_eq!(imported[0].saved.id, "");
+        assert_eq!(imported[0].saved.config.password.as_deref(), Some("pw"));
+        assert_eq!(imported[0].saved.config.ssh.secret.as_deref(), Some("key"));
+        // Secrets that came along are kept in the keychain.
+        assert!(imported[0].saved.save_password);
+        assert!(imported[0].notes.is_empty());
+        assert_eq!(
+            imported[1].notes,
+            vec!["No password in the file".to_owned()]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn saved(
         kind: DriverKind,

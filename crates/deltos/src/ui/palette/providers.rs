@@ -176,6 +176,8 @@ pub type Provider = fn(&Sources, &mut Vec<PaletteItem>);
 /// Every source of items, in the order they list before anything is typed.
 pub const PROVIDERS: &[Provider] = &[
     actions,
+    assist,
+    plugin_panels,
     panels,
     connections,
     objects,
@@ -333,6 +335,56 @@ fn actions(s: &Sources, out: &mut Vec<PaletteItem>) {
         )
         .search("objects search"),
     );
+}
+
+/// The plain-language query panel, when it is turned on.
+fn assist(s: &Sources, out: &mut Vec<PaletteItem>) {
+    if !s.app_state().settings.assist.enabled {
+        return;
+    }
+    let ws = s.workspace.clone();
+    out.push(
+        PaletteItem::new(
+            "action:assist",
+            Kind::Action,
+            Icon::Search,
+            "Ask for a query in plain language",
+            move |_, cx| ws.update(cx, |w, cx| w.open(PanelKind::Assist, true, cx)),
+        )
+        .search("ai model natural language question write sql"),
+    );
+}
+
+/// A command to open each panel plugin that is on.
+fn plugin_panels(s: &Sources, out: &mut Vec<PaletteItem>) {
+    let Some(plugins) = s.cx.try_global::<crate::plugins::Plugins>() else {
+        return;
+    };
+    let enabled = &s.app_state().settings.plugins;
+    for p in &plugins.installed {
+        let m = &p.manifest;
+        if m.kind != deltos_plugins::manifest::PluginKind::Panel
+            || !crate::plugins::is_on(enabled, p)
+        {
+            continue;
+        }
+        let ws = s.workspace.clone();
+        let id = m.id.clone();
+        out.push(
+            PaletteItem::new(
+                format!("plugin:{}", m.id),
+                Kind::Action,
+                Icon::Function,
+                m.name.clone(),
+                move |_, cx| {
+                    let kind = PanelKind::Plugin { id: id.clone() };
+                    ws.update(cx, |w, cx| w.open(kind, true, cx));
+                },
+            )
+            .detail("Plugin")
+            .search(format!("plugin {}", m.description)),
+        );
+    }
 }
 
 /// Opening a watch (empty, or on the statement at the query editor's cursor) and a
