@@ -17,6 +17,7 @@ use gpui::{
     uniform_list,
 };
 
+pub(crate) use dialogs::{Review, review};
 pub use dialogs::{confirm_drop, confirm_truncate, new_table};
 
 use crate::safety::Environment;

@@ -15,6 +15,7 @@ publish = false
 [workspace.dependencies]
 deltos-assist = { path = "crates/deltos-assist" }
 deltos-data = { path = "crates/deltos-data" }
+deltos-diff = { path = "crates/deltos-diff" }
 deltos-dock = { path = "crates/deltos-dock" }
 deltos-drivers = { path = "crates/deltos-drivers" }
 deltos-graph = { path = "crates/deltos-graph" }

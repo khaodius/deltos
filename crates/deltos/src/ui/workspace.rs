@@ -34,6 +34,7 @@ use gpui::{
 
 use crate::state::{AppState, StateEvent};
 use crate::ui::assist::AssistPanel;
+use crate::ui::compare::ComparePanel;
 use crate::ui::connections::ConnectionsPanel;
 use crate::ui::graph::GraphPanel;
 use crate::ui::history::HistoryPanel;
@@ -71,6 +72,7 @@ pub enum PanelView {
     Graph(Entity<GraphPanel>),
     Plugin(Entity<PluginPanel>),
     Assist(Entity<AssistPanel>),
+    Compare(Entity<ComparePanel>),
 }
 
 impl PanelView {
@@ -88,6 +90,7 @@ impl PanelView {
             PanelView::Graph(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Plugin(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Assist(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Compare(v) => AnyView::from(v.clone()).cached(full),
         }
     }
 
@@ -104,6 +107,7 @@ impl PanelView {
             PanelView::Graph(_) => "Graph".into(),
             PanelView::Plugin(v) => v.read(cx).title(),
             PanelView::Assist(_) => "Ask".into(),
+            PanelView::Compare(_) => "Compare".into(),
         }
     }
 
@@ -120,6 +124,7 @@ impl PanelView {
             PanelView::Graph(_) => Icon::Graph,
             PanelView::Plugin(_) => Icon::Function,
             PanelView::Assist(_) => Icon::Search,
+            PanelView::Compare(_) => Icon::Columns,
         }
     }
 
@@ -140,6 +145,7 @@ impl PanelView {
             PanelView::Table(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Query(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Graph(v) => Some(v.read(cx).focus_handle(cx)),
+            PanelView::Compare(v) => Some(v.read(cx).focus_handle(cx)),
             _ => None,
         }
     }
@@ -308,6 +314,7 @@ impl Workspace {
             StateEvent::ToggleGraph => {
                 this.toggle_graph(cx);
             }
+            StateEvent::Compare { mode, source } => this.compare(*mode, source.clone(), cx),
             _ => {}
         })];
         let mut this = Self {
@@ -374,6 +381,7 @@ impl Workspace {
                 let workspace = cx.entity().downgrade();
                 PanelView::Assist(cx.new(|cx| AssistPanel::new(state, workspace, cx)))
             }
+            PanelKind::Compare => PanelView::Compare(cx.new(|cx| ComparePanel::new(state, cx))),
         }
     }
 
@@ -675,6 +683,25 @@ impl Workspace {
     pub fn refresh_active(&mut self, cx: &mut Context<Self>) {
         if let Some(PanelView::Table(t)) = self.active_document().and_then(|p| self.views.get(&p)) {
             t.clone().update(cx, |t, cx| t.refresh(cx));
+        }
+    }
+
+    // ---- comparing ---------------------------------------------------------------------
+
+    /// Opens the Compare panel in `mode`, with `source` as its source side when given.
+    pub fn compare(
+        &mut self,
+        mode: crate::ui::compare::Mode,
+        source: Option<crate::ui::compare::Side>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open(PanelKind::Compare, true, cx);
+        let panel = self.views.values().find_map(|v| match v {
+            PanelView::Compare(c) => Some(c.clone()),
+            _ => None,
+        });
+        if let Some(panel) = panel {
+            panel.update(cx, |p, cx| p.start(mode, source, cx));
         }
     }
 

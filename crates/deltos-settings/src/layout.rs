@@ -43,6 +43,9 @@ pub enum PanelKind {
     },
     /// Writing a query from a question in plain language.
     Assist,
+    /// Two schemas, or the rows of two tables, compared, with the script that makes the
+    /// target match the source. What it compares is not kept across restarts.
+    Compare,
 }
 
 impl PanelKind {
@@ -66,6 +69,7 @@ impl PanelKind {
                 | PanelKind::Settings
                 | PanelKind::Tasks
                 | PanelKind::Graph
+                | PanelKind::Compare
         )
     }
 }

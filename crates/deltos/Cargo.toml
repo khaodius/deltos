@@ -18,6 +18,7 @@ anyhow.workspace = true
 base64 = "0.22"
 async-channel.workspace = true
 deltos-data.workspace = true
+deltos-diff.workspace = true
 deltos-dock.workspace = true
 deltos-drivers.workspace = true
 deltos-graph.workspace = true

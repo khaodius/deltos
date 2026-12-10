@@ -119,7 +119,10 @@ pub(super) struct PgColumn {
     pub name: String,
     pub type_name: String,
     pub not_null: bool,
+    /// For a generated column, the expression it is computed from.
     pub default: Option<String>,
+    /// `GENERATED ALWAYS AS (...) STORED`.
+    pub generated: bool,
     pub comment: Option<String>,
     pub primary_key: Option<u16>,
     /// Selected as `::text` because no decoder here reads its binary form.
@@ -165,7 +168,8 @@ impl TableInfo {
                         et.oid, et.typtype::text, et.typname::text, \
                         pg_catalog.pg_get_expr(d.adbin, d.adrelid), pg_catalog.col_description(c.oid, a.attnum), \
                         (SELECT pg_catalog.array_position(i.indkey::int2[], a.attnum) - pg_catalog.array_lower(i.indkey::int2[], 1) \
-                          FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary) \
+                          FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary), \
+                        COALESCE(pg_catalog.to_jsonb(a) ->> 'attgenerated', '') NOT IN ('', ' ') \
                  FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
@@ -224,6 +228,11 @@ impl TableInfo {
                 type_name: row.try_get(6).map_err(pg_error)?,
                 not_null: row.try_get(7).map_err(pg_error)?,
                 default: row.try_get(15).map_err(pg_error)?,
+                // Read through JSON: the column is new in PostgreSQL 12.
+                generated: row
+                    .try_get::<_, Option<bool>>(18)
+                    .map_err(pg_error)?
+                    .unwrap_or(false),
                 comment: row.try_get(16).map_err(pg_error)?,
                 primary_key: primary.and_then(|p| u16::try_from(p).ok()),
                 text_cast,
@@ -503,7 +512,11 @@ async fn table_definition(
             column.type_name
         );
         if let Some(default) = &column.default {
-            let _ = write!(line, " DEFAULT {default}");
+            if column.generated {
+                let _ = write!(line, " GENERATED ALWAYS AS ({default}) STORED");
+            } else {
+                let _ = write!(line, " DEFAULT {default}");
+            }
         }
         if column.not_null {
             line.push_str(" NOT NULL");
