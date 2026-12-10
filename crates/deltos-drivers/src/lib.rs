@@ -1,6 +1,6 @@
-//! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite and MongoDB, each
-//! implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a cargo
-//! feature of the same name (all on by default).
+//! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB, MongoDB,
+//! Redis, Cassandra and ScyllaDB, and ClickHouse, each implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a
+//! cargo feature of the same name (all on by default).
 //!
 //! # Design
 //!
@@ -47,7 +47,11 @@
         feature = "postgres",
         feature = "mysql",
         feature = "sqlite",
-        feature = "mongodb"
+        feature = "duckdb",
+        feature = "mongodb",
+        feature = "redis",
+        feature = "cassandra",
+        feature = "clickhouse"
     )),
     allow(dead_code, unused_imports)
 )]
@@ -59,7 +63,9 @@ use deltos_data::{Driver, DriverKind};
 pub mod classify;
 pub mod ddl;
 pub mod dry_run;
+pub mod federation;
 pub mod monitor;
+pub mod plugins;
 mod runtime;
 pub mod sql;
 mod tunnel;
@@ -69,17 +75,25 @@ mod util;
 #[cfg(feature = "tls")]
 mod tls;
 
+#[cfg(feature = "cassandra")]
+pub mod cassandra;
+#[cfg(feature = "clickhouse")]
+pub mod clickhouse;
+#[cfg(feature = "duckdb")]
+pub mod duckdb;
 #[cfg(feature = "mongodb")]
 pub mod mongodb;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "redis")]
+pub mod redis;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
 pub use tunnel::{through_tunnel, tunnel_target};
-pub use url::{kind_from_url, parse_url};
+pub use url::{file_kind, kind_from_url, parse_url};
 
 /// The driver for a kind of database, when this build includes one.
 pub fn driver(kind: DriverKind) -> Option<Arc<dyn Driver>> {
@@ -90,9 +104,31 @@ pub fn driver(kind: DriverKind) -> Option<Arc<dyn Driver>> {
         DriverKind::Mysql => Some(Arc::new(mysql::MysqlDriver)),
         #[cfg(feature = "sqlite")]
         DriverKind::Sqlite => Some(Arc::new(sqlite::SqliteDriver)),
+        #[cfg(feature = "duckdb")]
+        DriverKind::Duckdb => Some(Arc::new(duckdb::DuckdbDriver)),
         #[cfg(feature = "mongodb")]
         DriverKind::Mongodb => Some(Arc::new(mongodb::MongoDriver)),
+        #[cfg(feature = "redis")]
+        DriverKind::Redis => Some(Arc::new(redis::RedisDriver)),
+        #[cfg(feature = "cassandra")]
+        DriverKind::Cassandra => Some(Arc::new(cassandra::CassandraDriver)),
+        #[cfg(feature = "clickhouse")]
+        DriverKind::Clickhouse => Some(Arc::new(clickhouse::ClickhouseDriver)),
         _ => None,
+    }
+}
+
+/// The driver that opens `config`: the built-in one for its kind, or for
+/// [`DriverKind::Plugin`] the plugin driver registered under [`ConnectionConfig::plugin`].
+///
+/// [`ConnectionConfig::plugin`]: deltos_data::ConnectionConfig::plugin
+pub fn driver_for(
+    kind: DriverKind,
+    config: &deltos_data::ConnectionConfig,
+) -> Option<Arc<dyn Driver>> {
+    match kind {
+        DriverKind::Plugin => config.plugin.as_deref().and_then(plugins::get),
+        kind => driver(kind),
     }
 }
 
@@ -121,10 +157,22 @@ mod tests {
             cfg!(feature = "sqlite")
         );
         assert_eq!(
+            kinds.contains(&DriverKind::Duckdb),
+            cfg!(feature = "duckdb")
+        );
+        assert_eq!(
             kinds.contains(&DriverKind::Mongodb),
             cfg!(feature = "mongodb")
         );
-        assert!(!kinds.contains(&DriverKind::Redis));
+        assert_eq!(kinds.contains(&DriverKind::Redis), cfg!(feature = "redis"));
+        assert_eq!(
+            kinds.contains(&DriverKind::Cassandra),
+            cfg!(feature = "cassandra")
+        );
+        assert_eq!(
+            kinds.contains(&DriverKind::Clickhouse),
+            cfg!(feature = "clickhouse")
+        );
         for kind in kinds {
             assert_eq!(driver(kind).map(|d| d.kind()), Some(kind));
         }

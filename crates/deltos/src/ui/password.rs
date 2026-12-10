@@ -17,7 +17,7 @@ use crate::ui::{ButtonStyle, button, field, switch};
 /// server or the driver says it needs one. SSH errors are the tunnel's, not the
 /// database's.
 pub fn needs_password(kind: DriverKind, error: &str, had_password: bool) -> bool {
-    if had_password || kind == DriverKind::Sqlite {
+    if had_password || kind.is_file() {
         return false;
     }
     let e = error.to_ascii_lowercase();

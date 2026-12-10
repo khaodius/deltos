@@ -392,7 +392,11 @@ pub fn query_completer(
         let at = request.cursor - base;
         let analysis = match language {
             Language::Sql(d) => complete::analyze_sql(piece, at, d),
+            // CQL names, keywords and quoting follow PostgreSQL's closely enough.
+            Language::Cql => complete::analyze_sql(piece, at, Dialect::Postgres),
             Language::Mongo => complete::analyze_mongo(piece, at),
+            // Keys are data, not names to offer; commands are typed as in redis-cli.
+            Language::Redis => return None,
         };
         let prefix = &piece[analysis.prefix.clone()];
         let replace = base + analysis.prefix.start..base + analysis.prefix.end;
@@ -440,8 +444,10 @@ pub fn query_completer(
                         _ => ItemKind::Table,
                     };
                     let insert = match language {
-                        Language::Mongo => o.name.clone(),
-                        Language::Sql(_) => complete::quote_if_needed(dialect, &o.name),
+                        Language::Mongo | Language::Redis => o.name.clone(),
+                        Language::Sql(_) | Language::Cql => {
+                            complete::quote_if_needed(dialect, &o.name)
+                        }
                     };
                     let mut item = Item::new(o.name.clone(), kind, priority).insert(insert);
                     if let Some(ns) = path.last() {

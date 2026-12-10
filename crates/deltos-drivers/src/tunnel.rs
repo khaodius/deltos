@@ -10,10 +10,11 @@ use deltos_data::{ConnectionConfig, DriverKind, Error, Result};
 /// (127.0.0.1 when empty) and port (the driver's default when empty). A URL, when there
 /// is one, names the address instead.
 pub fn tunnel_target(kind: DriverKind, config: &ConnectionConfig) -> Result<(String, u16)> {
-    if kind == DriverKind::Sqlite {
-        return Err(Error::Connect(
-            "an SSH tunnel does not apply to SQLite, which opens a local file".into(),
-        ));
+    if kind.is_file() {
+        return Err(Error::Connect(format!(
+            "an SSH tunnel does not apply to {}, which opens a local file",
+            kind.label()
+        )));
     }
     let (host, port) = match url_authority(config)? {
         Some((host, port)) => (host, port.or(config.port)),
@@ -24,9 +25,31 @@ pub fn tunnel_target(kind: DriverKind, config: &ConnectionConfig) -> Result<(Str
         h => h.trim_start_matches('[').trim_end_matches(']').to_string(),
     };
     let port = port
+        .or_else(|| clickhouse_tls_port(kind, config))
         .or(kind.default_port())
         .ok_or_else(|| Error::Connect(format!("give the port {} listens on", kind.label())))?;
     Ok((host, port))
+}
+
+/// ClickHouse's HTTPS port, 8443, when the connection uses TLS and names no port.
+fn clickhouse_tls_port(kind: DriverKind, config: &ConnectionConfig) -> Option<u16> {
+    if kind != DriverKind::Clickhouse {
+        return None;
+    }
+    let url_tls = config.url.as_deref().is_some_and(|u| {
+        let scheme = u
+            .trim()
+            .split("://")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        scheme == "https" || scheme == "clickhouses"
+    });
+    let form_tls = matches!(
+        config.tls,
+        deltos_data::TlsMode::Require | deltos_data::TlsMode::VerifyFull
+    );
+    (url_tls || form_tls).then_some(8443)
 }
 
 /// The config the driver should use once the tunnel listens on `127.0.0.1:local_port`.
@@ -180,6 +203,24 @@ mod tests {
             ("::1".into(), 3307)
         );
         assert!(tunnel_target(DriverKind::Sqlite, &fields("", None)).is_err());
+        // ClickHouse over TLS listens on its HTTPS port.
+        assert_eq!(
+            t(
+                DriverKind::Clickhouse,
+                &with_url("clickhouses://ch.internal")
+            ),
+            ("ch.internal".into(), 8443)
+        );
+        let mut tls = fields("ch.internal", None);
+        tls.tls = deltos_data::TlsMode::VerifyFull;
+        assert_eq!(
+            t(DriverKind::Clickhouse, &tls),
+            ("ch.internal".into(), 8443)
+        );
+        assert_eq!(
+            t(DriverKind::Clickhouse, &fields("ch.internal", None)),
+            ("ch.internal".into(), 8123)
+        );
     }
 
     #[test]

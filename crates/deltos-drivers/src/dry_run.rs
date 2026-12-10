@@ -41,8 +41,14 @@ pub fn dry_run(text: &str, kind: DriverKind) -> Option<DryRun> {
         DriverKind::Mysql => sql(text, Dialect::Mysql)?,
         DriverKind::Sqlite => sql(text, Dialect::Sqlite)?,
         DriverKind::Postgres => sql(text, Dialect::Postgres)?,
-        // Their SQL differs (no `LIMIT` in SQL Server) or has no such writes.
-        DriverKind::Cassandra | DriverKind::Redis | DriverKind::Clickhouse | DriverKind::Mssql => {
+        // Their SQL differs (no `LIMIT` in SQL Server) or has no such writes; a DuckDB
+        // write may reach files and other connections, and a plugin's language is its own.
+        DriverKind::Cassandra
+        | DriverKind::Redis
+        | DriverKind::Clickhouse
+        | DriverKind::Mssql
+        | DriverKind::Duckdb
+        | DriverKind::Plugin => {
             return None;
         }
     };

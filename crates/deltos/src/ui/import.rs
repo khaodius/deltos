@@ -6,7 +6,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use deltos_data::DriverKind;
 use deltos_settings::SavedConnection;
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, IntoElement, Render, SharedString,
@@ -436,7 +435,7 @@ impl ImportView {
 /// `PostgreSQL · db.example.com:5432/shop via SSH bastion`.
 fn describe(c: &SavedConnection) -> String {
     let kind = c.kind.label();
-    if c.kind == DriverKind::Sqlite {
+    if c.kind.is_file() {
         return format!("{kind} · {}", c.config.database);
     }
     let mut out = format!("{kind} · ");
@@ -683,6 +682,7 @@ impl Render for ImportView {
 mod tests {
     use super::*;
     use deltos_data::ConnectionConfig;
+    use deltos_data::DriverKind;
 
     #[test]
     fn describes_connections() {

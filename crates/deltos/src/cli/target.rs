@@ -1,7 +1,8 @@
 //! Which database a command works on, and opening it.
 //!
 //! A target is a saved connection by name or id, the built-in demo, or a connection link
-//! as the app takes them (`postgres://...`, `mysql://...`, `mongodb://...`, a SQLite file).
+//! as the app takes them (`postgres://...`, `mysql://...`, `mongodb://...`, a SQLite or
+//! DuckDB file, a CSV or Parquet file).
 //! A saved connection brings its keychain password, SSH tunnel, tag and read-only setting.
 
 use std::sync::Arc;
@@ -188,7 +189,7 @@ pub fn location(c: &SavedConnection) -> String {
     if let Some(url) = cfg.url.as_deref().filter(|u| !u.trim().is_empty()) {
         return link::without_password(url);
     }
-    if c.kind == DriverKind::Sqlite {
+    if c.kind.is_file() {
         return cfg.database.clone();
     }
     let host = if cfg.host.is_empty() {

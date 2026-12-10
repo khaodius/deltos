@@ -69,10 +69,101 @@ impl Assessment {
 pub fn assess(text: &str, kind: DriverKind) -> Assessment {
     match kind {
         DriverKind::Mongodb => assess_mongo(text),
+        DriverKind::Redis => assess_redis(text),
         DriverKind::Mysql => assess_sql(text, Dialect::Mysql),
+        DriverKind::Clickhouse => assess_clickhouse(text),
         DriverKind::Sqlite => assess_sql(text, Dialect::Sqlite),
+        DriverKind::Cassandra => assess_cql(text),
         _ => assess_sql(text, Dialect::Postgres),
     }
+}
+
+/// Judges CQL text. Each statement is read with PostgreSQL's rules once what CQL reads
+/// differently (its comments, strings and `$$` bodies) is taken out, so text the server
+/// skips cannot hide a statement from the classifier, nor text it runs be skipped. A
+/// batch's statements are judged one by one. `USE` only picks a keyspace.
+#[cfg(feature = "cassandra")]
+pub fn assess_cql(text: &str) -> Assessment {
+    use crate::cassandra::cql;
+    cql::statement_ranges(text)
+        .into_iter()
+        .map(|range| {
+            let statement = &text[range];
+            if cql::use_target(statement).is_some() {
+                return Assessment::read();
+            }
+            let text = cql::for_assessment(statement);
+            let judged = assess_sql(&text, Dialect::Postgres);
+            // Only CQL's own reads count as reads: PostgreSQL also reads `TABLE`,
+            // `VALUES`, `WITH`, `SHOW` and `EXPLAIN` as such, which CQL has not.
+            let verb = text
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| !w.is_empty())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            // `LIST` and `DESCRIBE` read the schema and the roles; PostgreSQL has no such
+            // statements and would call them writes.
+            if matches!(verb.as_str(), "LIST" | "DESCRIBE" | "DESC") {
+                return Assessment::read();
+            }
+            if judged.is_read_only() && verb != "SELECT" {
+                Assessment::new(Risk::Write, "a statement Deltos can't read")
+            } else {
+                judged
+            }
+        })
+        .fold(Assessment::read(), Assessment::max)
+}
+
+/// Without the Cassandra driver, CQL is judged as PostgreSQL's SQL.
+#[cfg(not(feature = "cassandra"))]
+pub fn assess_cql(text: &str) -> Assessment {
+    assess_sql(text, Dialect::Postgres)
+}
+
+/// Judges ClickHouse SQL. The text is first read the way ClickHouse reads it (its
+/// comments nest and `/*! */` is only a comment, unlike MySQL's), so nothing the server
+/// runs is hidden, then judged with MySQL's rules. Only ClickHouse's own reads count as
+/// reads: `BACKUP`, `KILL`, `CREATE TEMPORARY TABLE` and the like are writes whatever
+/// MySQL would make of them. `USE` and a plain `SET name = value` only change what later
+/// statements see.
+#[cfg(feature = "clickhouse")]
+pub fn assess_clickhouse(text: &str) -> Assessment {
+    use crate::clickhouse;
+    let clean = clickhouse::for_assessment(text);
+    clean
+        .split(';')
+        .filter(|piece| !piece.trim().is_empty())
+        .map(|piece| {
+            let verb = piece
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| !w.is_empty())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            match verb.as_str() {
+                // `EXISTS TABLE t` only asks whether something is there.
+                "USE" | "EXISTS" => return Assessment::read(),
+                "SET" if clickhouse::parse_set(piece).is_some() => return Assessment::read(),
+                _ => {}
+            }
+            let judged = assess_sql(piece, Dialect::Mysql);
+            let reads = matches!(
+                verb.as_str(),
+                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "EXISTS"
+            );
+            if judged.is_read_only() && !reads {
+                Assessment::new(Risk::Write, "a statement Deltos can't read")
+            } else {
+                judged
+            }
+        })
+        .fold(Assessment::read(), Assessment::max)
+}
+
+/// Without the ClickHouse driver, its SQL is judged as MySQL's.
+#[cfg(not(feature = "clickhouse"))]
+pub fn assess_clickhouse(text: &str) -> Assessment {
+    assess_sql(text, Dialect::Mysql)
 }
 
 /// Judges SQL text in `dialect`.
@@ -681,6 +772,212 @@ pub fn assess_mongo(text: &str) -> Assessment {
     }
 }
 
+/// Judges Redis commands as typed for `redis-cli`. Text that does not parse runs nothing,
+/// so it counts as a read; a command not known to read counts as a write.
+#[cfg(feature = "redis")]
+pub fn assess_redis(text: &str) -> Assessment {
+    let Ok(commands) = crate::redis::command::parse(text) else {
+        return Assessment::read();
+    };
+    commands
+        .iter()
+        .map(redis_command)
+        .fold(Assessment::read(), Assessment::max)
+}
+
+#[cfg(not(feature = "redis"))]
+pub fn assess_redis(_text: &str) -> Assessment {
+    Assessment::new(Risk::Write, "a Redis command")
+}
+
+/// Redis commands that only read or report.
+#[cfg(feature = "redis")]
+const REDIS_READS: &[&str] = &[
+    "BITCOUNT",
+    "BITFIELD_RO",
+    "BITPOS",
+    "COMMAND",
+    "DBSIZE",
+    "DUMP",
+    "ECHO",
+    "EXISTS",
+    "EXPIRETIME",
+    "GEODIST",
+    "GEOHASH",
+    "GEOPOS",
+    "GEORADIUSBYMEMBER_RO",
+    "GEORADIUS_RO",
+    "GEOSEARCH",
+    "GET",
+    "GETBIT",
+    "GETRANGE",
+    "HEXISTS",
+    "HGET",
+    "HGETALL",
+    "HKEYS",
+    "HLEN",
+    "HMGET",
+    "HRANDFIELD",
+    "HSCAN",
+    "HSTRLEN",
+    "HVALS",
+    "INFO",
+    "KEYS",
+    "LASTSAVE",
+    "LCS",
+    "LINDEX",
+    "LLEN",
+    "LOLWUT",
+    "LPOS",
+    "LRANGE",
+    "MGET",
+    "PEXPIRETIME",
+    "PFCOUNT",
+    "PING",
+    "PTTL",
+    "RANDOMKEY",
+    "ROLE",
+    "SCAN",
+    "SCARD",
+    "SDIFF",
+    "SELECT",
+    "SINTER",
+    "SINTERCARD",
+    "SISMEMBER",
+    "SMEMBERS",
+    "SORT_RO",
+    "SMISMEMBER",
+    "SRANDMEMBER",
+    "SSCAN",
+    "STRLEN",
+    "SUBSTR",
+    "SUNION",
+    "TIME",
+    "TOUCH",
+    "TTL",
+    "TYPE",
+    "XINFO",
+    "XLEN",
+    "XPENDING",
+    "XRANGE",
+    "XREAD",
+    "XREVRANGE",
+    "ZCARD",
+    "ZCOUNT",
+    "ZDIFF",
+    "ZINTER",
+    "ZINTERCARD",
+    "ZLEXCOUNT",
+    "ZMSCORE",
+    "ZRANDMEMBER",
+    "ZRANGE",
+    "ZRANGEBYLEX",
+    "ZRANGEBYSCORE",
+    "ZRANK",
+    "ZREVRANGE",
+    "ZREVRANGEBYLEX",
+    "ZREVRANGEBYSCORE",
+    "ZREVRANK",
+    "ZSCAN",
+    "ZSCORE",
+    "ZUNION",
+    "JSON.GET",
+    "JSON.MGET",
+    "JSON.TYPE",
+    "JSON.STRLEN",
+    "JSON.OBJLEN",
+    "JSON.OBJKEYS",
+    "JSON.ARRLEN",
+    "FT.SEARCH",
+    "FT.AGGREGATE",
+    "FT.INFO",
+    "FT._LIST",
+    "FT.EXPLAIN",
+];
+
+/// Redis commands that read with one subcommand, by the subcommands that read.
+#[cfg(feature = "redis")]
+const REDIS_READING_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("CLIENT", &["ID", "INFO", "LIST", "GETNAME"]),
+    ("CONFIG", &["GET"]),
+    ("MEMORY", &["USAGE", "STATS", "DOCTOR"]),
+    ("OBJECT", &["ENCODING", "FREQ", "IDLETIME", "REFCOUNT"]),
+    ("SLOWLOG", &["GET", "LEN"]),
+    ("ACL", &["WHOAMI", "LIST", "USERS", "CAT"]),
+];
+
+#[cfg(feature = "redis")]
+fn redis_command(command: &crate::redis::command::Command) -> Assessment {
+    let name = command.name();
+    let sub = command
+        .args
+        .get(1)
+        .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+        .unwrap_or_default();
+    if REDIS_READS.contains(&name.as_str()) {
+        return Assessment::read();
+    }
+    if REDIS_READING_SUBCOMMANDS
+        .iter()
+        .any(|(n, subs)| *n == name && subs.contains(&sub.as_str()))
+    {
+        return Assessment::read();
+    }
+    if matches!(name.as_str(), "SORT" | "GEORADIUS" | "GEORADIUSBYMEMBER") {
+        let stores = command
+            .args
+            .iter()
+            .skip(1)
+            .any(|a| a.eq_ignore_ascii_case(b"STORE") || a.eq_ignore_ascii_case(b"STOREDIST"));
+        return if stores {
+            Assessment::new(Risk::Remove, format!("{name} … STORE"))
+        } else {
+            Assessment::read()
+        };
+    }
+    let both = || format!("{name} {sub}");
+    match (name.as_str(), sub.as_str()) {
+        // Whole databases, the server itself, or every script.
+        (
+            "FLUSHALL" | "FLUSHDB" | "SHUTDOWN" | "DEBUG" | "REPLICAOF" | "SLAVEOF" | "SWAPDB"
+            | "FAILOVER",
+            _,
+        ) => Assessment::new(Risk::Unbounded, name),
+        ("SCRIPT" | "FUNCTION", "FLUSH") | ("CLUSTER", "RESET" | "FLUSHSLOTS") => {
+            Assessment::new(Risk::Unbounded, both())
+        }
+        ("FUNCTION", "DELETE")
+        | ("ACL", "DELUSER")
+        | ("CLIENT", "KILL")
+        | ("XGROUP", "DESTROY" | "DELCONSUMER")
+        | ("CONFIG", "SET" | "RESETSTAT" | "REWRITE")
+        | ("MODULE", "UNLOAD") => Assessment::new(Risk::Remove, both()),
+        (
+            "DEL" | "UNLINK" | "GETDEL" | "HDEL" | "HGETDEL" | "SREM" | "ZREM" | "LREM" | "XDEL"
+            | "LTRIM" | "XTRIM" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX"
+            | "SPOP" | "LPOP" | "RPOP" | "LMPOP" | "ZMPOP" | "BLPOP" | "BRPOP" | "BLMPOP"
+            | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "ZPOPMIN" | "ZPOPMAX" | "EXPIRE" | "PEXPIRE"
+            | "EXPIREAT" | "PEXPIREAT" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
+            | "RESTORE" | "MIGRATE" | "JSON.DEL" | "JSON.FORGET" | "FT.DROPINDEX" | "FT.DROP",
+            _,
+        ) => Assessment::new(Risk::Remove, name),
+        // These overwrite the key they store into.
+        (
+            "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE"
+            | "ZDIFFSTORE" | "ZRANGESTORE" | "GEOSEARCHSTORE" | "BITOP" | "COPY",
+            _,
+        ) => Assessment::new(Risk::Remove, name),
+        // A script can run any command, FLUSHALL included.
+        ("EVAL" | "EVALSHA" | "FCALL", _) => {
+            Assessment::new(Risk::Remove, format!("{name} (a script)"))
+        }
+        ("RENAME" | "RENAMENX" | "MOVE" | "PERSIST", _) => Assessment::new(Risk::Alter, name),
+        // `EVAL` and modules can do anything; scripts marked read-only cannot write.
+        ("EVAL_RO" | "EVALSHA_RO" | "FCALL_RO", _) => Assessment::read(),
+        _ => Assessment::new(Risk::Write, name),
+    }
+}
+
 #[cfg(not(feature = "mongodb"))]
 pub fn assess_mongo(_text: &str) -> Assessment {
     Assessment::new(Risk::Write, "a MongoDB statement")
@@ -812,6 +1109,73 @@ mod tests {
 
     fn my(sql: &str) -> Risk {
         assess(sql, DriverKind::Mysql).risk
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn judges_clickhouse() {
+        let judge = |t: &str| assess(t, DriverKind::Clickhouse).risk;
+        for read in [
+            "SELECT 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SHOW TABLES",
+            "EXPLAIN SELECT 1",
+            "DESCRIBE TABLE t",
+            "EXISTS TABLE t",
+            "USE shop",
+            "SET max_threads = 4",
+            "SELECT '/*', $$ */ DROP $$, `--` FROM t",
+            "SELECT 1 # comment\n",
+            "SELECT 1 /* a /* b */ DROP TABLE t */",
+        ] {
+            assert_eq!(judge(read), Risk::Read, "{read}");
+        }
+        for write in [
+            // MySQL would run what is in `/*! */`; ClickHouse skips it.
+            "/*!SELECT 1*/ BACKUP TABLE db.t TO Disk('backups', 'x')",
+            // ClickHouse nests comments, so the BACKUP is outside them.
+            "/* /* */ SELECT 1 */ BACKUP TABLE db.t TO Disk('backups', 'x')",
+            "KILL QUERY WHERE 1",
+            "CREATE TEMPORARY TABLE t (a UInt8)",
+            "SELECT 1; BACKUP TABLE t TO Disk('b', 'x')",
+            "SELECT $x$ ; $x$; INSERT INTO t VALUES (1)",
+            "SYSTEM DROP DNS CACHE",
+            "SET ROLE admin",
+            "OPTIMIZE TABLE t",
+            // ClickHouse's `WITH expression AS name` is not read; it errs towards a write.
+            "WITH 1 AS x SELECT x",
+        ] {
+            assert!(judge(write) >= Risk::Write, "{write}");
+        }
+        assert_eq!(judge("DROP TABLE t"), Risk::Remove);
+    }
+
+    #[test]
+    fn judges_cql() {
+        let cql = |text: &str| assess(text, DriverKind::Cassandra).risk;
+        assert_eq!(cql("SELECT * FROM ks.t WHERE k = 1"), Risk::Read);
+        assert_eq!(cql("INSERT INTO t (k) VALUES (1)"), Risk::Write);
+        assert_eq!(
+            cql("BEGIN BATCH INSERT INTO t (k) VALUES (1); APPLY BATCH"),
+            Risk::Write
+        );
+        assert_eq!(cql("// a comment\nDROP TABLE t"), Risk::Remove);
+        assert_eq!(cql("TRUNCATE t"), Risk::Remove);
+        assert_eq!(cql("ALTER TABLE t ADD c int"), Risk::Alter);
+        assert_eq!(cql("SELECT '//' FROM t"), Risk::Read);
+        // CQL's block comments do not nest, and `//` after `*/` still starts a comment.
+        assert_eq!(cql("/* /* */ DROP TABLE t"), Risk::Remove);
+        assert_eq!(cql("/* c *///x\nDROP TABLE t"), Risk::Remove);
+        assert_eq!(cql("SELECT $a$ FROM t; DROP TABLE t; $a$"), Risk::Remove);
+        assert_eq!(cql("USE shop"), Risk::Read);
+        assert_eq!(cql("USE shop; TRUNCATE t"), Risk::Remove);
+        // A carriage return ends a line comment, as it does for the server.
+        assert_eq!(cql("-- x\rTRUNCATE\nTABLE t"), Risk::Remove);
+        assert_eq!(cql("-- x\rDROP\nTABLE t"), Risk::Remove);
+        assert_eq!(cql("-- x\rINSERT INTO t (k)\nVALUES (1)"), Risk::Write);
+        assert_eq!(cql("TABLE t"), Risk::Write);
+        assert_eq!(cql("LIST ROLES"), Risk::Read);
+        assert_eq!(cql("DESCRIBE KEYSPACES"), Risk::Read);
     }
 
     fn lite(sql: &str) -> Risk {
@@ -1211,5 +1575,42 @@ mod tests {
         );
         // The driver refuses what it cannot parse, so nothing runs.
         assert_eq!(m("db.orders.find({"), Risk::Read);
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn judges_redis_commands() {
+        let redis = |text: &str| assess(text, DriverKind::Redis).risk;
+        for text in [
+            "GET user:1",
+            "hgetall \"user:1\"",
+            "SCAN 0 MATCH user:* COUNT 100\nTTL user:1",
+            "CONFIG GET maxmemory",
+            "client list",
+            "# a comment",
+            "",
+        ] {
+            assert_eq!(redis(text), Risk::Read, "{text}");
+        }
+        assert_eq!(redis("SET a 1"), Risk::Write);
+        assert_eq!(redis("CONFIG SET maxmemory 1gb"), Risk::Remove);
+        assert_eq!(redis("EVAL \"return 1\" 0"), Risk::Remove);
+        assert_eq!(redis("MODULE.SOMETHING x"), Risk::Write);
+        assert_eq!(redis("RENAME a b"), Risk::Alter);
+        assert_eq!(redis("GET a\nDEL a"), Risk::Remove);
+        assert_eq!(redis("flushdb"), Risk::Unbounded);
+        assert_eq!(redis("SHUTDOWN NOSAVE"), Risk::Unbounded);
+        assert_eq!(redis("script flush"), Risk::Unbounded);
+        assert_eq!(redis("CLIENT KILL ID 5"), Risk::Remove);
+        assert_eq!(redis("SORT list STORE dest"), Risk::Remove);
+        assert_eq!(redis("SORT list LIMIT 0 10"), Risk::Read);
+        assert_eq!(redis("GEORADIUS g 0 0 5 km STORE d"), Risk::Remove);
+        assert_eq!(redis("BLPOP q 1"), Risk::Remove);
+        assert_eq!(redis("XREADGROUP GROUP g c STREAMS s >"), Risk::Write);
+        assert_eq!(
+            assess("CONFIG SET x 1", DriverKind::Redis).what,
+            "CONFIG SET"
+        );
+        assert_eq!(assess("FLUSHALL", DriverKind::Redis).what, "FLUSHALL");
     }
 }

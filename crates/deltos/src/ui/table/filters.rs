@@ -84,7 +84,8 @@ fn placeholder(op: FilterOp) -> &'static str {
 /// The SQL flavour of a driver, for the preview.
 pub fn dialect(kind: DriverKind) -> Option<Dialect> {
     match kind {
-        DriverKind::Postgres => Some(Dialect::Postgres),
+        // DuckDB reads PostgreSQL's quoting and literals.
+        DriverKind::Postgres | DriverKind::Duckdb => Some(Dialect::Postgres),
         DriverKind::Mysql => Some(Dialect::Mysql),
         DriverKind::Sqlite => Some(Dialect::Sqlite),
         _ => None,
@@ -461,6 +462,21 @@ impl TablePanel {
         if let Some(dialect) = dialect(kind) {
             return Some(sql::where_preview(dialect, &request).map_err(|e| e.to_string()));
         }
+        if kind == DriverKind::Clickhouse {
+            return Some(
+                deltos_drivers::clickhouse::where_clause(&request)
+                    .map(|w| w.trim_start().to_string())
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        if kind == DriverKind::Cassandra {
+            let columns = self.grid.read(cx).columns().clone();
+            return Some(
+                deltos_drivers::cassandra::where_clause(&columns, &request)
+                    .map(|w| w.trim_start().to_string())
+                    .map_err(|e| e.to_string()),
+            );
+        }
         if kind == DriverKind::Mongodb {
             let columns = self.grid.read(cx).columns().clone();
             let kind_of = |name: &str| {
@@ -486,6 +502,17 @@ impl TablePanel {
                 sql::select_preview(dialect, &from, &self.preview_request(cx))
             }
             None => match self.preview(cx) {
+                Some(Ok(filter))
+                    if matches!(kind, DriverKind::Cassandra | DriverKind::Clickhouse) =>
+                {
+                    let from = edit::table_name(kind, &self.object);
+                    let filter = if filter.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {filter}")
+                    };
+                    Ok(format!("SELECT * FROM {from}{filter};"))
+                }
                 Some(Ok(filter)) => Ok(mongo_find(&self.object, &filter)),
                 Some(Err(e)) => Err(deltos_data::Error::Query(e)),
                 None => return,

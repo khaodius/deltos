@@ -166,11 +166,12 @@ impl Engine {
         if self.mongo() { "Shell" } else { "SQL" }
     }
 
-    /// The database row's label: PostgreSQL's is its schemas. SQLite has one database.
+    /// The database row's label: PostgreSQL's and DuckDB's are their schemas. SQLite
+    /// has one database.
     pub fn database_label(self) -> Option<&'static str> {
         match self.0 {
             DriverKind::Sqlite => None,
-            DriverKind::Postgres => Some("Schema"),
+            DriverKind::Postgres | DriverKind::Duckdb => Some("Schema"),
             _ => Some("Database"),
         }
     }
@@ -210,6 +211,7 @@ impl Engine {
             DriverKind::Postgres => "PostgreSQL".into(),
             DriverKind::Mysql => "MySQL".into(),
             DriverKind::Sqlite => "SQLite".into(),
+            DriverKind::Duckdb => "DuckDB".into(),
             DriverKind::Mongodb => "MongoDB".into(),
             other => format!("{other:?}"),
         }
@@ -328,12 +330,16 @@ pub fn enter_namespace(
                 }
             }
         }
-        DriverKind::Postgres => {
+        DriverKind::Postgres | DriverKind::Duckdb => {
             // Database then schema; a path of the database alone has no schema to name.
             let Some(schema) = namespace.get(1) else {
                 return String::new();
             };
-            let set = format!("SET search_path TO {};\n", q(schema));
+            let set = if engine.0 == DriverKind::Duckdb {
+                format!("USE {};\n", q(schema))
+            } else {
+                format!("SET search_path TO {};\n", q(schema))
+            };
             match (mode, first) {
                 (DatabaseMode::None, _) => String::new(),
                 (_, false) | (DatabaseMode::Use, _) => set,
@@ -362,11 +368,16 @@ fn mongo_db(db: &str) -> String {
 }
 
 /// `object` as a dump's statements name it. A MySQL dump leaves the database to `USE`,
-/// as `SHOW CREATE TABLE` does, so it loads into whichever database it is run in.
+/// as `SHOW CREATE TABLE` does, so it loads into whichever database it is run in. A
+/// DuckDB dump names the schema only, for the same reason.
 pub fn dml_object(kind: DriverKind, object: &ObjectRef) -> ObjectRef {
     match kind {
         DriverKind::Mysql => ObjectRef {
             namespace: Vec::new(),
+            ..object.clone()
+        },
+        DriverKind::Duckdb => ObjectRef {
+            namespace: object.namespace.iter().skip(1).cloned().collect(),
             ..object.clone()
         },
         _ => object.clone(),

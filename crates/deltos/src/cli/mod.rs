@@ -62,7 +62,9 @@ Commands:
   help, version
 
 <conn> is a saved connection's name or id, `demo`, or a link: postgres://...,
-mysql://..., mariadb://..., mongodb://..., sqlite:///path or a SQLite file path.
+mysql://..., mariadb://..., mongodb://..., sqlite:///path, duckdb:///path, or the
+path of a SQLite or DuckDB file. A CSV, TSV, Parquet or JSON file, or a folder of
+them, opens in DuckDB with each file as a view.
 
 Query:
   -e, --execute SQL      a statement to run; repeat for more. A script with several
@@ -219,7 +221,16 @@ fn runtime() -> Result<Net, Fail> {
     Net::new().map_err(|e| Fail::from(format!("could not start the async runtime: {e}")))
 }
 
-fn connect(args: &Args, target: &Target, net: &Net) -> Result<target::Open, Fail> {
+fn connect(
+    args: &Args,
+    settings: &Settings,
+    target: &Target,
+    net: &Net,
+) -> Result<target::Open, Fail> {
+    // A DuckDB query can read the saved connections with `deltos()`.
+    if target.kind == deltos_data::DriverKind::Duckdb {
+        crate::federation::install(net.handle(), &settings.connections);
+    }
     target::open(target, net, args.flag("accept-host-key"))
         .map_err(|e| Fail::from(format!("could not connect to {}: {e}", target.name)))
 }
@@ -287,7 +298,7 @@ fn test(args: &Args, settings: &Settings) -> Done {
     let target = target_of(args, settings)?;
     let net = runtime()?;
     let started = Instant::now();
-    let open = connect(args, &target, &net)?;
+    let open = connect(args, settings, &target, &net)?;
     let took = started.elapsed();
     println!(
         "Connected to {} ({}) in {} ms{}",
@@ -306,7 +317,7 @@ fn objects(args: &Args, settings: &Settings) -> Done {
     args.only_values(&[]).map_err(Fail::usage)?;
     let target = target_of(args, settings)?;
     let net = runtime()?;
-    let open = connect(args, &target, &net)?;
+    let open = connect(args, settings, &target, &net)?;
     let h = net.handle();
     let json = args.flag("json");
     let Some(ns) = args.positional.get(1).map(|n| args::path(n)) else {
@@ -425,7 +436,7 @@ fn query(args: &Args, settings: &Settings) -> Done {
         }
     };
     let net = runtime()?;
-    let open = connect(args, &target, &net)?;
+    let open = connect(args, settings, &target, &net)?;
     let mut out = Out::new(output.as_deref())?;
     let options = ExecuteOptions {
         batch_size: 1000,
@@ -539,7 +550,7 @@ fn export(args: &Args, settings: &Settings) -> Done {
         ));
     }
     let net = runtime()?;
-    let open = connect(args, &target, &net)?;
+    let open = connect(args, settings, &target, &net)?;
     let h = net.handle();
     let object = find_object(&h, &open.conn, spec, args.value("namespace"))?;
     let writer = format
@@ -640,7 +651,7 @@ fn export_all(args: &Args, settings: &Settings) -> Done {
         ));
     }
     let net = runtime()?;
-    let open = connect(args, &target, &net)?;
+    let open = connect(args, settings, &target, &net)?;
     let h = net.handle();
     let under: Vec<Vec<String>> = args
         .value("namespace")
@@ -760,7 +771,7 @@ fn import(args: &Args, settings: &Settings) -> Done {
         )));
     }
     let net = runtime()?;
-    let open = connect(args, &target, &net)?;
+    let open = connect(args, settings, &target, &net)?;
     let h = net.handle();
     let namespace = args.value("namespace").map(args::path);
     let progress = Progress::default();

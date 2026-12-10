@@ -240,6 +240,7 @@ impl AppState {
     pub fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         f(&mut self.settings);
         self.settings.sanitize();
+        crate::federation::connections_changed(&self.settings.connections);
         self.rebuild_theme(cx);
         cx.emit(StateEvent::Settings);
         cx.notify();
@@ -369,6 +370,8 @@ impl AppState {
             if let Some(Err(e)) = job.await {
                 tracing::warn!("could not keep the password in the keychain: {e}");
             }
+            // DuckDB's `deltos()` opens new sessions with the password as it is now.
+            deltos_drivers::federation::forget_all();
         })
         .detach();
     }
@@ -594,6 +597,8 @@ impl AppState {
             if let Some(Err(e)) = job.await {
                 tracing::warn!("could not keep the password in the keychain: {e}");
             }
+            // DuckDB's `deltos()` opens new sessions with the password as it is now.
+            deltos_drivers::federation::forget_all();
         })
         .detach();
     }
@@ -975,7 +980,7 @@ pub async fn open_on_runtime(
     config: ConnectionConfig,
     ask: deltos_ssh::AskHostKey,
 ) -> Result<Opened, String> {
-    let tunneled = config.ssh.enabled && kind != DriverKind::Sqlite;
+    let tunneled = config.ssh.enabled && !kind.is_file();
     if !tunneled {
         let conn = connect_on_runtime(kind, &config).await?;
         return Ok(Opened {
@@ -1030,11 +1035,12 @@ async fn connect_on_runtime(
     kind: DriverKind,
     config: &ConnectionConfig,
 ) -> Result<Arc<dyn Connection>, String> {
-    let Some(driver) = deltos_drivers::driver(kind) else {
-        return Err(format!(
-            "{} is not supported in this build yet.",
-            kind.label()
-        ));
+    let Some(driver) = deltos_drivers::driver_for(kind, config) else {
+        return Err(match (kind, config.plugin.as_deref()) {
+            (DriverKind::Plugin, Some(id)) => format!("The plugin {id} is not installed."),
+            (DriverKind::Plugin, None) => "This connection names no plugin.".to_owned(),
+            _ => format!("{} is not supported in this build yet.", kind.label()),
+        });
     };
     // Not every driver bounds its own connect: a firewall that drops packets would
     // otherwise keep the attempt open for minutes.
@@ -1177,6 +1183,10 @@ pub fn init(
 ) -> Entity<AppState> {
     let themes = paths.as_ref().map(Paths::scan_themes).unwrap_or_default();
     serve_host_keys(cx);
+    // DuckDB's `deltos()` reaches the saved connections, but not the demo's.
+    if !demo {
+        crate::federation::install(cx.global::<Net>().handle(), &settings.connections);
+    }
     let state = cx.new(|cx| {
         let mut state = AppState {
             settings,
