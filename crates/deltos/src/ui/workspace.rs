@@ -40,6 +40,7 @@ use crate::ui::graph::GraphPanel;
 use crate::ui::history::HistoryPanel;
 use crate::ui::icons::Icon;
 use crate::ui::inspector::InspectorPanel;
+use crate::ui::monitor::MonitorPanel;
 use crate::ui::panel_window::PanelWindow;
 use crate::ui::plugin_panel::PluginPanel;
 use crate::ui::query::QueryPanel;
@@ -47,6 +48,7 @@ use crate::ui::settings::SettingsPanel;
 use crate::ui::sidebar::ObjectsPanel;
 use crate::ui::table::TablePanel;
 use crate::ui::tasks::TasksPanel;
+use crate::ui::watch::WatchPanel;
 
 /// How far the pointer moves with the button down before a press becomes a drag.
 const DRAG_SLOP: f32 = 5.0;
@@ -72,6 +74,8 @@ pub enum PanelView {
     Graph(Entity<GraphPanel>),
     Plugin(Entity<PluginPanel>),
     Assist(Entity<AssistPanel>),
+    Watch(Entity<WatchPanel>),
+    Monitor(Entity<MonitorPanel>),
     Compare(Entity<ComparePanel>),
 }
 
@@ -90,6 +94,8 @@ impl PanelView {
             PanelView::Graph(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Plugin(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Assist(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Watch(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Monitor(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Compare(v) => AnyView::from(v.clone()).cached(full),
         }
     }
@@ -107,6 +113,8 @@ impl PanelView {
             PanelView::Graph(_) => "Graph".into(),
             PanelView::Plugin(v) => v.read(cx).title(),
             PanelView::Assist(_) => "Ask".into(),
+            PanelView::Watch(v) => v.read(cx).title(),
+            PanelView::Monitor(v) => v.read(cx).title(cx),
             PanelView::Compare(_) => "Compare".into(),
         }
     }
@@ -124,6 +132,8 @@ impl PanelView {
             PanelView::Graph(_) => Icon::Graph,
             PanelView::Plugin(_) => Icon::Function,
             PanelView::Assist(_) => Icon::Search,
+            PanelView::Watch(_) => Icon::Pulse,
+            PanelView::Monitor(_) => Icon::Gauge,
             PanelView::Compare(_) => Icon::Columns,
         }
     }
@@ -134,6 +144,8 @@ impl PanelView {
             PanelView::Table(v) => Some(v.read(cx).connection_id().to_owned()),
             PanelView::Query(v) => v.read(cx).connection_id().map(str::to_owned),
             PanelView::Graph(v) => v.read(cx).connection_id().map(str::to_owned),
+            PanelView::Watch(v) => v.read(cx).connection_id().map(str::to_owned),
+            PanelView::Monitor(v) => Some(v.read(cx).connection_id().to_owned()),
             _ => None,
         }
     }
@@ -145,6 +157,8 @@ impl PanelView {
             PanelView::Table(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Query(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Graph(v) => Some(v.read(cx).focus_handle(cx)),
+            PanelView::Watch(v) => Some(v.read(cx).focus_handle(cx)),
+            PanelView::Monitor(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Compare(v) => Some(v.read(cx).focus_handle(cx)),
             _ => None,
         }
@@ -270,6 +284,23 @@ pub struct Workspace {
     _subs: Vec<Subscription>,
 }
 
+/// Whether enough of a window at `r` lies on one of `displays` to take hold of it: the
+/// top strip where its title bar is, at least 64 by 24 pixels of it. With no displays
+/// listed, nothing can be checked and every place counts.
+pub fn reachable(r: &Rect, displays: &[Bounds<Pixels>]) -> bool {
+    if displays.is_empty() {
+        return true;
+    }
+    let (left, right, top) = (r.x, r.x + r.w.max(240.), r.y);
+    displays.iter().any(|d| {
+        let (dl, dt) = (f32::from(d.origin.x), f32::from(d.origin.y));
+        let (dr, db) = (dl + f32::from(d.size.width), dt + f32::from(d.size.height));
+        let wide = right.min(dr) - left.max(dl);
+        let tall = (top + 24.).min(db) - top.max(dt);
+        wide >= 64. && tall >= 24.
+    })
+}
+
 /// Whether window positions on screen are known: not on Wayland.
 pub fn screen_positions_known() -> bool {
     !(cfg!(target_os = "linux")
@@ -381,15 +412,47 @@ impl Workspace {
                 let workspace = cx.entity().downgrade();
                 PanelView::Assist(cx.new(|cx| AssistPanel::new(state, workspace, cx)))
             }
+            PanelKind::Watch {
+                connection,
+                statement,
+                interval,
+            } => {
+                let (connection, statement) = (connection.clone(), statement.clone());
+                let interval = *interval;
+                PanelView::Watch(
+                    cx.new(|cx| WatchPanel::new(state, connection, statement, interval, cx)),
+                )
+            }
+            PanelKind::Monitor { connection } => {
+                let connection = connection.clone();
+                PanelView::Monitor(cx.new(|cx| MonitorPanel::new(state, connection, cx)))
+            }
             PanelKind::Compare => PanelView::Compare(cx.new(|cx| ComparePanel::new(state, cx))),
         }
     }
 
-    /// Copies each query panel's text into the layout, so it survives a restart. Says
-    /// whether any changed.
+    /// Copies each query panel's text, and each watch's statement, connection and
+    /// interval, into the layout, so they survive a restart. Says whether any changed.
     pub fn sync_query_text(&mut self, cx: &App) -> bool {
         let mut changed = false;
         for p in &mut self.layout.panels {
+            if let (
+                PanelKind::Watch {
+                    connection,
+                    statement,
+                    interval,
+                },
+                Some(PanelView::Watch(v)),
+            ) = (&mut p.kind, self.views.get(&p.id))
+            {
+                let (c, s, i) = v.read(cx).config();
+                if *connection != c || statement.as_str() != s || *interval != i {
+                    *connection = c;
+                    *statement = s.to_owned();
+                    *interval = i;
+                    changed = true;
+                }
+            }
             if let (PanelKind::Query { text, .. }, Some(PanelView::Query(v))) =
                 (&mut p.kind, self.views.get(&p.id))
             {
@@ -1435,6 +1498,10 @@ impl Workspace {
         let settings = &self.state.read(cx).settings;
         let own_bar = settings.appearance.custom_title_bar;
         let decorations = crate::decorations(settings);
+        // A window saved on a screen that is no longer there (a monitor unplugged since,
+        // a workspace saved on another machine) opens on the main screen instead.
+        let displays: Vec<Bounds<Pixels>> = cx.displays().iter().map(|d| d.bounds()).collect();
+        let saved = saved.filter(|r| !screen_positions_known() || reachable(r, &displays));
         let bounds = saved.map_or_else(
             || Bounds::centered(None, size(px(880.), px(560.)), cx),
             |r| Bounds {
@@ -1797,5 +1864,48 @@ fn edge_part(b: Bounds<Pixels>, edge: Edge, share: f32) -> Bounds<Pixels> {
             origin: point(b.left(), b.bottom() - h * share),
             size: size(w, h * share),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(x: f32, w: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(0.)),
+            size: size(px(w), px(1080.)),
+        }
+    }
+
+    #[test]
+    fn windows_on_a_missing_screen_are_not_reachable() {
+        let two = [screen(0., 1920.), screen(1920., 2560.)];
+        let one = &two[..1];
+        let right = Rect {
+            x: 2400.,
+            y: 100.,
+            w: 800.,
+            h: 500.,
+        };
+        assert!(reachable(&right, &two));
+        assert!(!reachable(&right, one));
+        // Hanging off the left edge with its title bar still in reach.
+        let edge = Rect {
+            x: -700.,
+            y: 40.,
+            w: 800.,
+            h: 500.,
+        };
+        assert!(reachable(&edge, one));
+        // Above every screen, so its title bar cannot be taken.
+        let above = Rect {
+            x: 100.,
+            y: -400.,
+            w: 800.,
+            h: 300.,
+        };
+        assert!(!reachable(&above, one));
+        assert!(reachable(&above, &[]));
     }
 }

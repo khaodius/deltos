@@ -516,3 +516,67 @@ async fn filter_operators_keep_the_right_rows() {
     ];
     assert_eq!(ids(any, true).await, int(&[1, 6]));
 }
+
+/// The monitor's views run on MySQL and MariaDB, and a long statement shows as long
+/// running and stops.
+#[tokio::test]
+async fn monitor_sees_and_stops_a_long_statement() {
+    use crate::monitor::{self, Stop, View};
+    use std::time::{Duration, Instant};
+    // The app monitors on a connection the server keeps read-only; stopping must work
+    // there.
+    let (Some(url), Some(other)) = (test_url(), connect().await) else {
+        return;
+    };
+    let config = ConnectionConfig {
+        url: Some(url),
+        tls: TlsMode::Prefer,
+        options: vec![("read_only".into(), "true".into())],
+        ..Default::default()
+    };
+    let conn = MysqlDriver.connect(&config).await.expect("connect");
+    let version = conn.server_version();
+    let sleeper = tokio::spawn(async move {
+        let started = Instant::now();
+        let mut out = Vec::new();
+        if let Ok(mut s) = other
+            .execute(
+                "SELECT SLEEP(30) AS deltos_monitor_test",
+                &ExecuteOptions::default(),
+            )
+            .await
+        {
+            while let Some(Ok(batch)) = s.batches.next().await {
+                out.extend(batch.rows);
+            }
+        }
+        (out, started.elapsed())
+    });
+    for view in View::ALL {
+        let sql = monitor::statement(DriverKind::Mysql, &version, view, 1).unwrap();
+        let stream = run(conn.as_ref(), &sql).await;
+        assert!(!stream.columns.is_empty(), "{view:?} on {version}");
+    }
+    let slow = monitor::statement(DriverKind::Mysql, &version, View::Slow, 1).unwrap();
+    let mut id = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rows = rows_of(conn.as_ref(), &slow).await;
+        id = rows
+            .iter()
+            .find(|r| {
+                r.last()
+                    .is_some_and(|q| q.to_string().contains("deltos_monitor_test"))
+            })
+            .map(|r| r[0].clone());
+        if id.is_some() {
+            break;
+        }
+    }
+    let id = id.expect("the sleep is listed as long running");
+    let stop = monitor::stop_statement(DriverKind::Mysql, &id, Stop::Statement).unwrap();
+    run(conn.as_ref(), &stop).await;
+    // An interrupted SLEEP returns 1 at once instead of 0 after 30 s.
+    let (_, took) = sleeper.await.unwrap();
+    assert!(took < Duration::from_secs(20));
+}

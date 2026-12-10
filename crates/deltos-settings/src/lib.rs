@@ -20,17 +20,19 @@ mod presets;
 pub mod secrets;
 mod theme_file;
 pub mod vault;
+mod workspaces;
 
 pub use graph::{GRAPH_VIEWS_KEPT, GraphMemory, GraphPlace};
 pub use layout::{
     CONNECTIONS_PANEL, INSPECTOR_PANEL, OBJECTS_PANEL, PanelKind, SavedLayout, SavedPanel,
-    WindowPlacement,
+    WATCH_INTERVALS, WindowPlacement, watch_interval,
 };
 pub use presets::{
     BUILT_IN_PRESETS, LastSession, LayoutPreset, PRESET_LIMIT, PresetChild, PresetNode,
     PresetPanel, unique_name,
 };
 pub use theme_file::{COLOR_KEYS, ColorKey, ThemeBase, ThemeError, ThemeFile, parse_color};
+pub use workspaces::{SavedWorkspace, WORKSPACE_LIMIT};
 
 /// The settings file, section by section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +54,10 @@ pub struct Settings {
     /// rather than costing the whole file.
     #[serde(deserialize_with = "presets::lenient")]
     pub layout_presets: Vec<LayoutPreset>,
+    /// Whole sessions the user saved by name: tabs, panel windows and connections. One
+    /// this version cannot read is skipped, as presets are.
+    #[serde(deserialize_with = "workspaces::lenient")]
+    pub workspaces: Vec<SavedWorkspace>,
     /// Where the graph view looked last.
     pub graph: GraphMemory,
     pub plugins: Plugins,
@@ -132,6 +138,7 @@ impl Default for Settings {
             layout: SavedLayout::default(),
             session: LastSession::default(),
             layout_presets: Vec::new(),
+            workspaces: Vec::new(),
             graph: GraphMemory::default(),
             plugins: Plugins::default(),
             assist: Assist::default(),
@@ -957,6 +964,7 @@ impl Settings {
         }
         self.layout.sanitize();
         presets::sanitize(&mut self.layout_presets);
+        workspaces::sanitize(&mut self.workspaces);
         self.graph.sanitize();
     }
 
