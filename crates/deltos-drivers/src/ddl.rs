@@ -141,7 +141,7 @@ impl Flavor {
         }
     }
 
-    fn dialect(self) -> Dialect {
+    pub fn dialect(self) -> Dialect {
         match self {
             Flavor::Postgres => Dialect::Postgres,
             Flavor::Mysql => Dialect::Mysql,
@@ -150,7 +150,7 @@ impl Flavor {
     }
 
     /// Two names that the database would take as the same column or index.
-    fn same_name(self, a: &str, b: &str) -> bool {
+    pub fn same_name(self, a: &str, b: &str) -> bool {
         match self {
             Flavor::Postgres | Flavor::Mongo => a == b,
             Flavor::Mysql | Flavor::Sqlite { .. } => a.eq_ignore_ascii_case(b),

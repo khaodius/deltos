@@ -1676,6 +1676,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "deltos-data",
+ "deltos-diff",
  "deltos-dock",
  "deltos-drivers",
  "deltos-graph",
@@ -1707,6 +1708,18 @@ dependencies = [
  "futures",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "deltos-diff"
+version = "0.2.3"
+dependencies = [
+ "deltos-data",
+ "deltos-drivers",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -104,7 +104,7 @@ fn toggle_in(list: &mut Vec<String>, name: String) {
 // ---------------------------------------------------------------------------------------
 // Reviewing statements.
 
-pub(super) struct Review {
+pub(crate) struct Review {
     pub title: String,
     pub subtitle: String,
     pub connection: Arc<dyn Connection>,
@@ -134,7 +134,7 @@ struct ReviewDialog {
     _subs: Vec<Subscription>,
 }
 
-pub(super) fn review(mut review: Review, window: &mut Window, cx: &mut App) {
+pub(crate) fn review(mut review: Review, window: &mut Window, cx: &mut App) {
     let on_done = std::mem::replace(&mut review.on_done, Box::new(|_| {}));
     let view = cx.new(|cx| {
         let mut subs = Vec::new();

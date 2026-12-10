@@ -37,6 +37,9 @@ pub enum PanelKind {
     /// between them. Where it looks is kept in [`crate::GraphMemory`], not here, so it
     /// survives the panel being closed.
     Graph,
+    /// Two schemas, or the rows of two tables, compared, with the script that makes the
+    /// target match the source. What it compares is not kept across restarts.
+    Compare,
 }
 
 impl PanelKind {
@@ -60,6 +63,7 @@ impl PanelKind {
                 | PanelKind::Settings
                 | PanelKind::Tasks
                 | PanelKind::Graph
+                | PanelKind::Compare
         )
     }
 }
