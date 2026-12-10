@@ -117,7 +117,7 @@ The answer is a view: a tree of nodes the app draws in its own style.
 | `table` | `columns`, `rows` (strings) |
 | `divider` | |
 
-Views are cut to 5,000 nodes, 32 levels, 1,000 table rows and 10,000 characters per text.
+Views are cut to 5,000 nodes, 16 levels, 1,000 table rows and 10,000 characters per text.
 
 ### Drivers
 
