@@ -14,6 +14,8 @@ Wayland) and Windows. This page describes how the pieces fit together, and why.
 | `deltos-dock` | The panel layout as plain data: split trees for the main window and each torn-off window, with every move as a method. No UI code. |
 | `deltos-settings` | `settings.toml` (with defaults, sanitizing and atomic saves), the saved layout, theme files and the keychain. |
 | `deltos-updater` | Checking, verifying and installing signed releases. |
+| `deltos-assist` | Plain-language questions to queries: which tables fit a question, the schema as the prompt shows it, the prompt with the dialect named, the query taken out of the answer, and a client for OpenAI-style chat APIs. No UI. |
+| `deltos-plugins` | The plugin sandbox: manifests, the WebAssembly interpreter with its memory and fuel limits, the host calls each plugin is granted, the panel view tree, and the adapter that makes a driver plugin a `Driver`. See [PLUGINS.md](PLUGINS.md). |
 | `deltos` | The app: state, theme, views and the GPUI glue. |
 
 Only `deltos` depends on GPUI. Everything below it can be tested without a window.
@@ -223,6 +225,9 @@ and imports are off. Other screens:
 - `DELTOS_DEMO=wide`: the 300 column table.
 - `DELTOS_DEMO=popout`: the inspector in its own window.
 - `DELTOS_DEMO=graph`: the graph, opened on the `orders` table's `user_id` column.
+- `DELTOS_DEMO=lint`: a query tab with mistakes underlined and the joins offered after a `JOIN`.
+- `DELTOS_DEMO=plugin`: the first panel plugin in `DELTOS_PLUGINS`, turned on for the session.
+- `DELTOS_DEMO=assist`: the plain-language query panel, as set in Settings > Editor.
 
 The demo starts from the default layout and never writes settings.
 
@@ -252,6 +257,11 @@ Logs go to standard error so they never mix into results.
   `~/.config/deltos/` on Linux and `%APPDATA%\khaodius\deltos\config\` on Windows.
 - Passwords are in the system keychain under the service `dev.khaodius.deltos`, never in the
   file.
+- Connections move between computers in an encrypted `.deltosvault` file
+  (`deltos-settings/src/vault.rs`): JSON with a header naming Argon2id and its costs, then the
+  connections and their keychain secrets sealed with AES-256-GCM under the derived key, the
+  header authenticated with them. Export is in the connection list's `…` menu; Import a file
+  recognizes the file and asks for its passphrase. Reading caps the costs a file may ask for.
 - Theme files are in `themes/` next to the settings.
 - A crash writes `crash.log` there too.
 - Query spill files go in the cache directory under `spill/`.

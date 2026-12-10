@@ -33,6 +33,7 @@ use gpui::{
 };
 
 use crate::state::{AppState, StateEvent};
+use crate::ui::assist::AssistPanel;
 use crate::ui::compare::ComparePanel;
 use crate::ui::connections::ConnectionsPanel;
 use crate::ui::graph::GraphPanel;
@@ -41,6 +42,7 @@ use crate::ui::icons::Icon;
 use crate::ui::inspector::InspectorPanel;
 use crate::ui::monitor::MonitorPanel;
 use crate::ui::panel_window::PanelWindow;
+use crate::ui::plugin_panel::PluginPanel;
 use crate::ui::query::QueryPanel;
 use crate::ui::settings::SettingsPanel;
 use crate::ui::sidebar::ObjectsPanel;
@@ -70,6 +72,8 @@ pub enum PanelView {
     Settings(Entity<SettingsPanel>),
     Tasks(Entity<TasksPanel>),
     Graph(Entity<GraphPanel>),
+    Plugin(Entity<PluginPanel>),
+    Assist(Entity<AssistPanel>),
     Watch(Entity<WatchPanel>),
     Monitor(Entity<MonitorPanel>),
     Compare(Entity<ComparePanel>),
@@ -88,6 +92,8 @@ impl PanelView {
             PanelView::Settings(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Tasks(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Graph(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Plugin(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Assist(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Watch(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Monitor(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Compare(v) => AnyView::from(v.clone()).cached(full),
@@ -105,6 +111,8 @@ impl PanelView {
             PanelView::Settings(_) => "Settings".into(),
             PanelView::Tasks(_) => "Tasks".into(),
             PanelView::Graph(_) => "Graph".into(),
+            PanelView::Plugin(v) => v.read(cx).title(),
+            PanelView::Assist(_) => "Ask".into(),
             PanelView::Watch(v) => v.read(cx).title(),
             PanelView::Monitor(v) => v.read(cx).title(cx),
             PanelView::Compare(_) => "Compare".into(),
@@ -122,6 +130,8 @@ impl PanelView {
             PanelView::Settings(_) => Icon::Settings,
             PanelView::Tasks(_) => Icon::Activity,
             PanelView::Graph(_) => Icon::Graph,
+            PanelView::Plugin(_) => Icon::Function,
+            PanelView::Assist(_) => Icon::Search,
             PanelView::Watch(_) => Icon::Pulse,
             PanelView::Monitor(_) => Icon::Gauge,
             PanelView::Compare(_) => Icon::Columns,
@@ -300,8 +310,34 @@ pub fn screen_positions_known() -> bool {
 impl Workspace {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut layout = state.read(cx).settings.layout.clone();
+        if !state.read(cx).settings.assist.enabled {
+            // An Ask tab saved while the feature was on does not come back when it is off.
+            let gone: Vec<PanelId> = layout
+                .panels
+                .iter()
+                .filter(|p| p.kind == PanelKind::Assist)
+                .map(|p| p.id)
+                .collect();
+            for id in gone {
+                layout.dock.remove(id);
+                layout.panels.retain(|p| p.id != id);
+            }
+        }
         layout.sanitize();
-        let subs = vec![cx.subscribe(&state, |this, _, event, cx| match event {
+        let subs = vec![cx.subscribe(&state, |this, state, event, cx| match event {
+            StateEvent::Settings if !state.read(cx).settings.assist.enabled => {
+                // Turning plain-language queries off closes the Ask panels.
+                let open: Vec<PanelId> = this
+                    .layout
+                    .panels
+                    .iter()
+                    .filter(|p| p.kind == PanelKind::Assist)
+                    .map(|p| p.id)
+                    .collect();
+                for id in open {
+                    this.close_now(id, cx);
+                }
+            }
             StateEvent::Open { kind, pin } => this.open(kind.clone(), *pin, cx),
             StateEvent::ShowInGraph { connection, focus } => {
                 this.show_in_graph(Some((connection.clone(), focus.clone())), cx)
@@ -367,6 +403,14 @@ impl Workspace {
             PanelKind::Graph => {
                 let workspace = cx.entity().downgrade();
                 PanelView::Graph(cx.new(|cx| GraphPanel::new(state, workspace, cx)))
+            }
+            PanelKind::Plugin { id } => {
+                let id = id.clone();
+                PanelView::Plugin(cx.new(|cx| PluginPanel::new(state, id, cx)))
+            }
+            PanelKind::Assist => {
+                let workspace = cx.entity().downgrade();
+                PanelView::Assist(cx.new(|cx| AssistPanel::new(state, workspace, cx)))
             }
             PanelKind::Watch {
                 connection,
@@ -859,7 +903,10 @@ impl Workspace {
     /// `DELTOS_DEMO`: opens the demo connection and a screen to look at. `settings` opens
     /// Settings, `connections` the connection list, `wide` the 300 column table, `query`
     /// a query tab that runs at once, `popout` the big table with the inspector in its own
-    /// window, `graph` the graph on the orders table's `user_id` column; anything else
+    /// window, `graph` the graph on the orders table's `user_id` column, `lint` a query tab
+    /// with mistakes underlined and joins offered, `plugin` the first panel plugin from
+    /// `DELTOS_PLUGINS`, turned on for the session, `assist` the plain-language query panel;
+    /// anything else
     /// opens the 50 million row table.
     pub fn start_demo(&mut self, screen: &str, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| s.open_demo(cx));
@@ -877,6 +924,29 @@ impl Workspace {
                 connection: Some(connection),
                 text: "SELECT * FROM orders LIMIT 100000;\n\n-- Ctrl+Enter runs the statement at the cursor.\nSELECT COUNT(*) FROM users;".into(),
             },
+            "lint" => PanelKind::Query {
+                connection: Some(connection),
+                text: "SELECT o.id, u.nam FROM orders o JOIN users u ON u.id = o.user_id\nWHERE o.status = NULL;\n\nDELETE FROM orders;\n\nSELECT * FROM orders o JOIN ".into(),
+            },
+            "assist" => PanelKind::Assist,
+            "plugin" => {
+                let first = cx.try_global::<crate::plugins::Plugins>().and_then(|p| {
+                    p.installed
+                        .iter()
+                        .find(|i| i.manifest.kind == deltos_plugins::manifest::PluginKind::Panel)
+                        .cloned()
+                });
+                match first {
+                    Some(p) => {
+                        let (m, grants) = (p.manifest.clone(), crate::plugins::asks(&p));
+                        self.state.update(cx, |s, cx| {
+                            s.update_settings(cx, |s| s.plugins.set(&m.id, true, grants))
+                        });
+                        PanelKind::Plugin { id: m.id.clone() }
+                    }
+                    None => PanelKind::Settings,
+                }
+            }
             "wide" => PanelKind::Table {
                 connection,
                 object: object("public", "events_wide", deltos_data::ObjectKind::Table),
@@ -886,7 +956,7 @@ impl Workspace {
                 object: object("public", "orders", deltos_data::ObjectKind::Table),
             },
         };
-        let run = matches!(kind, PanelKind::Query { .. });
+        let run = matches!(kind, PanelKind::Query { .. }) && screen == "query";
         let graph = match &kind {
             PanelKind::Table { connection, object } if screen == "graph" => Some((
                 connection.clone(),
@@ -905,6 +975,15 @@ impl Workspace {
         if screen == "popout" {
             // A torn-off inspector, to see a floating panel window.
             self.pop_out(deltos_settings::INSPECTOR_PANEL, None, false, cx);
+        }
+        if screen == "lint"
+            && let Some(q) = self.views.values().find_map(|v| match v {
+                PanelView::Query(q) => Some(q.clone()),
+                _ => None,
+            })
+        {
+            // The checks on a few mistakes, and the joins offered after the last JOIN.
+            q.update(cx, |q, cx| q.show_completions(cx));
         }
         if run {
             let query = self.views.values().find_map(|v| match v {

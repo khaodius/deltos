@@ -15,12 +15,15 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 async-channel.workspace = true
 deltos-data.workspace = true
 deltos-diff.workspace = true
 deltos-dock.workspace = true
 deltos-drivers.workspace = true
 deltos-graph.workspace = true
+deltos-plugins.workspace = true
+deltos-assist.workspace = true
 deltos-grid.workspace = true
 deltos-settings.workspace = true
 deltos-ssh.workspace = true
@@ -36,6 +39,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 percent-encoding = "2"
 unicode-segmentation = "1.12"
+zeroize = "1"
 
 [lints]
 workspace = true

@@ -174,6 +174,24 @@ bundled; the grid uses Malgun Gothic where it is installed. You can also pick an
 installed on your system, each previewed in its own face, or load your own colors from
 a [theme file](docs/THEMES.md).
 
+## Plain-language queries
+
+Off until you turn it on in Settings > Editor. Then the Ask panel, from the command palette,
+writes a query from a question such as "revenue per product last month". It uses a model
+you choose: a local one through Ollama, llama.cpp or LM Studio, or a hosted service that
+speaks the OpenAI chat API, with your own key kept in the system keychain. No model ships
+with Deltos. For each question it reads the live connection's schema, picks the tables that
+fit, and sends their names, column types, keys and indexes (field shapes for MongoDB) with
+the database's dialect named. Rows are never sent. The query opens in a query tab and runs
+only when you run it, with the usual confirmations.
+
+## Plugins
+
+Add panels as WebAssembly plugins; database drivers have their interface fixed and arrive
+in a later version. Each plugin runs in a sandbox with a cap on memory and work, stays off
+until you turn it on in Settings > Plugins, and reaches only what its manifest asks for:
+read-only queries on the active connection, or TCP to the servers it names. See [docs/PLUGINS.md](docs/PLUGINS.md) and the example in `examples/plugins`.
+
 ## Install
 
 **Windows** (PowerShell):

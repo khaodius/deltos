@@ -40,7 +40,7 @@ use crate::snippets;
 use crate::state::{AppState, HistoryEntry, Inspected, StateEvent};
 use crate::tasks::{self, CacheFollower, CancelFn, TaskId, TaskOutcome};
 use crate::theme::{Theme, theme};
-use crate::ui::completion::{ExtraItems, query_completer};
+use crate::ui::completion::{ExtraItems, query_completer, query_linter};
 use crate::ui::editor::{Editor, EditorEvent};
 use crate::ui::environment;
 use crate::ui::grid::{GridEvent, GridView};
@@ -260,7 +260,11 @@ impl QueryPanel {
                 .collect()
         });
         let completer = query_completer(state.clone(), connection_cell.clone(), Some(saved));
-        editor.update(cx, |e, _| e.set_completer(completer));
+        let linter = query_linter(state.clone(), connection_cell.clone());
+        editor.update(cx, |e, _| {
+            e.set_completer(completer);
+            e.set_linter(linter);
+        });
         let subs = vec![
             cx.subscribe(&editor, |_, editor, e, cx| match e {
                 EditorEvent::Changed => {
@@ -269,6 +273,15 @@ impl QueryPanel {
                 }
             }),
             cx.subscribe(&state, |this, state, e, cx| {
+                // Tables may have new columns or be gone; the checks read them afresh.
+                if let StateEvent::DataChanged {
+                    connection,
+                    structure: true,
+                } = e
+                {
+                    crate::ui::completion::forget_columns(connection, cx);
+                    this.editor.update(cx, |e, cx| e.refresh_completions(cx));
+                }
                 if let StateEvent::Sessions | StateEvent::ActiveSession = e {
                     // A tab opened before any connection follows the first one that opens.
                     if this.connection.is_none() {
@@ -359,6 +372,11 @@ impl QueryPanel {
     }
 
     /// Tells the editor and its completer which connection and language are in use.
+    /// Opens the completion popup at the cursor, as the shortcut does.
+    pub fn show_completions(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.complete(true, cx));
+    }
+
     fn sync_connection(&mut self, cx: &mut Context<Self>) {
         *self.connection_cell.borrow_mut() = self.connection.clone();
         let language = self.language(cx);

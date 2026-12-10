@@ -5,7 +5,9 @@
 
 pub mod complete;
 pub mod format;
+pub mod joins;
 pub mod lex;
+pub mod lint;
 pub mod plan;
 pub mod split;
 

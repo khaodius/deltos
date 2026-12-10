@@ -2,6 +2,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assist;
 mod cli;
 mod demo;
 mod history_file;
@@ -9,6 +10,7 @@ mod import;
 mod lang;
 mod link;
 mod net;
+mod plugins;
 mod safety;
 mod session;
 mod snippets;
@@ -928,6 +930,7 @@ fn main() {
                 .map(|p| p.config_dir.join("palette-recent.txt"));
             ui::palette::recent::init(recent, cx);
             tasks::init(cx);
+            plugins::init(paths.as_ref().map(Paths::plugins), demo.is_some(), cx);
             let state = state::init(settings, paths, demo.is_some(), cx);
             let updates = UpdateModel::init(state.clone(), cx);
             let workspace = cx.new(|cx| Workspace::new(state.clone(), cx));

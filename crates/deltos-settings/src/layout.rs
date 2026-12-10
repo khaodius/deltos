@@ -37,6 +37,12 @@ pub enum PanelKind {
     /// between them. Where it looks is kept in [`crate::GraphMemory`], not here, so it
     /// survives the panel being closed.
     Graph,
+    /// A panel a plugin draws, by the plugin's id.
+    Plugin {
+        id: String,
+    },
+    /// Writing a query from a question in plain language.
+    Assist,
     /// One read statement run again on an interval, with its first value drawn as a
     /// sparkline. The samples are kept only while the app runs.
     Watch {
