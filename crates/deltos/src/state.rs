@@ -1017,7 +1017,7 @@ pub async fn open_on_runtime(
 }
 
 /// Opens a driver connection with `config` as it is, with no tunnel.
-fn connect_driver(
+pub(crate) fn connect_driver(
     kind: DriverKind,
     config: ConnectionConfig,
     cx: &App,

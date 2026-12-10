@@ -328,6 +328,11 @@ impl QueryPanel {
         self.editor.read(cx).text().to_owned()
     }
 
+    /// The selection, or the statement the cursor is in, as Run would take it.
+    pub fn statement_at_cursor(&self, cx: &App) -> String {
+        self.editor.read(cx).statement_at_cursor()
+    }
+
     /// The editor's text, borrowed, to compare without copying it.
     pub fn text_ref<'a>(&self, cx: &'a App) -> &'a str {
         self.editor.read(cx).text()

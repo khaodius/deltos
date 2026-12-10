@@ -1623,7 +1623,9 @@ fn url_from_fields(config: &ConnectionConfig) -> String {
     url.push_str(&utf8_percent_encode(config.database.trim(), USERINFO).to_string());
     let mut first = true;
     for (key, value) in &config.options {
-        if key == "srv" || key.is_empty() {
+        // `srv` picks the scheme, and `read_only` is the app's own option (MongoDB has no
+        // read-only session); the server would refuse either as an unknown option.
+        if key == "srv" || key.eq_ignore_ascii_case("read_only") || key.is_empty() {
             continue;
         }
         url.push(if first { '?' } else { '&' });

@@ -28,6 +28,7 @@ pub enum Icon {
     Eyedropper,
     Filter,
     Function,
+    Gauge,
     Graph,
     Grid,
     History,
@@ -42,6 +43,7 @@ pub enum Icon {
     Plug,
     Plus,
     PopOut,
+    Pulse,
     Refresh,
     Restore,
     Schema,
@@ -62,7 +64,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 48] = [
+    pub const ALL: [Icon; 50] = [
         Self::Logo,
         Self::Activity,
         Self::Check,
@@ -80,6 +82,7 @@ impl Icon {
         Self::Eyedropper,
         Self::Filter,
         Self::Function,
+        Self::Gauge,
         Self::Graph,
         Self::Grid,
         Self::History,
@@ -94,6 +97,7 @@ impl Icon {
         Self::Plug,
         Self::Plus,
         Self::PopOut,
+        Self::Pulse,
         Self::Refresh,
         Self::Restore,
         Self::Schema,
@@ -132,6 +136,7 @@ impl Icon {
             Self::Eyedropper => "eyedropper",
             Self::Filter => "filter",
             Self::Function => "function",
+            Self::Gauge => "gauge",
             Self::Graph => "graph",
             Self::Grid => "grid",
             Self::History => "history",
@@ -146,6 +151,7 @@ impl Icon {
             Self::Plug => "plug",
             Self::Plus => "plus",
             Self::PopOut => "pop-out",
+            Self::Pulse => "pulse",
             Self::Refresh => "refresh",
             Self::Restore => "restore",
             Self::Schema => "schema",
@@ -189,6 +195,7 @@ impl Icon {
             Self::Eyedropper => include_bytes!("../../../../assets/ui-icons/eyedropper.svg"),
             Self::Filter => include_bytes!("../../../../assets/ui-icons/filter.svg"),
             Self::Function => include_bytes!("../../../../assets/ui-icons/function.svg"),
+            Self::Gauge => include_bytes!("../../../../assets/ui-icons/gauge.svg"),
             Self::Graph => include_bytes!("../../../../assets/ui-icons/graph.svg"),
             Self::Grid => include_bytes!("../../../../assets/ui-icons/grid.svg"),
             Self::History => include_bytes!("../../../../assets/ui-icons/history.svg"),
@@ -203,6 +210,7 @@ impl Icon {
             Self::Plug => include_bytes!("../../../../assets/ui-icons/plug.svg"),
             Self::Plus => include_bytes!("../../../../assets/ui-icons/plus.svg"),
             Self::PopOut => include_bytes!("../../../../assets/ui-icons/pop-out.svg"),
+            Self::Pulse => include_bytes!("../../../../assets/ui-icons/pulse.svg"),
             Self::Refresh => include_bytes!("../../../../assets/ui-icons/refresh.svg"),
             Self::Restore => include_bytes!("../../../../assets/ui-icons/restore.svg"),
             Self::Schema => include_bytes!("../../../../assets/ui-icons/schema.svg"),
