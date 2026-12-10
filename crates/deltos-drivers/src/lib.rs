@@ -1,5 +1,5 @@
 //! Database drivers for Deltos: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB, MongoDB,
-//! Redis, and Cassandra and ScyllaDB, each implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a
+//! Redis, Cassandra and ScyllaDB, and ClickHouse, each implementing [`deltos_data::Driver`] and [`deltos_data::Connection`] behind a
 //! cargo feature of the same name (all on by default).
 //!
 //! # Design
@@ -50,7 +50,8 @@
         feature = "duckdb",
         feature = "mongodb",
         feature = "redis",
-        feature = "cassandra"
+        feature = "cassandra",
+        feature = "clickhouse"
     )),
     allow(dead_code, unused_imports)
 )]
@@ -74,6 +75,8 @@ mod tls;
 
 #[cfg(feature = "cassandra")]
 pub mod cassandra;
+#[cfg(feature = "clickhouse")]
+pub mod clickhouse;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 #[cfg(feature = "mongodb")]
@@ -107,6 +110,8 @@ pub fn driver(kind: DriverKind) -> Option<Arc<dyn Driver>> {
         DriverKind::Redis => Some(Arc::new(redis::RedisDriver)),
         #[cfg(feature = "cassandra")]
         DriverKind::Cassandra => Some(Arc::new(cassandra::CassandraDriver)),
+        #[cfg(feature = "clickhouse")]
+        DriverKind::Clickhouse => Some(Arc::new(clickhouse::ClickhouseDriver)),
         _ => None,
     }
 }
@@ -161,6 +166,10 @@ mod tests {
         assert_eq!(
             kinds.contains(&DriverKind::Cassandra),
             cfg!(feature = "cassandra")
+        );
+        assert_eq!(
+            kinds.contains(&DriverKind::Clickhouse),
+            cfg!(feature = "clickhouse")
         );
         for kind in kinds {
             assert_eq!(driver(kind).map(|d| d.kind()), Some(kind));

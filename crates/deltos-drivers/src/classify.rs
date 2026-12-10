@@ -71,6 +71,7 @@ pub fn assess(text: &str, kind: DriverKind) -> Assessment {
         DriverKind::Mongodb => assess_mongo(text),
         DriverKind::Redis => assess_redis(text),
         DriverKind::Mysql => assess_sql(text, Dialect::Mysql),
+        DriverKind::Clickhouse => assess_clickhouse(text),
         DriverKind::Sqlite => assess_sql(text, Dialect::Sqlite),
         DriverKind::Cassandra => assess_cql(text),
         _ => assess_sql(text, Dialect::Postgres),
@@ -118,6 +119,51 @@ pub fn assess_cql(text: &str) -> Assessment {
 #[cfg(not(feature = "cassandra"))]
 pub fn assess_cql(text: &str) -> Assessment {
     assess_sql(text, Dialect::Postgres)
+}
+
+/// Judges ClickHouse SQL. The text is first read the way ClickHouse reads it (its
+/// comments nest and `/*! */` is only a comment, unlike MySQL's), so nothing the server
+/// runs is hidden, then judged with MySQL's rules. Only ClickHouse's own reads count as
+/// reads: `BACKUP`, `KILL`, `CREATE TEMPORARY TABLE` and the like are writes whatever
+/// MySQL would make of them. `USE` and a plain `SET name = value` only change what later
+/// statements see.
+#[cfg(feature = "clickhouse")]
+pub fn assess_clickhouse(text: &str) -> Assessment {
+    use crate::clickhouse;
+    let clean = clickhouse::for_assessment(text);
+    clean
+        .split(';')
+        .filter(|piece| !piece.trim().is_empty())
+        .map(|piece| {
+            let verb = piece
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| !w.is_empty())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            match verb.as_str() {
+                // `EXISTS TABLE t` only asks whether something is there.
+                "USE" | "EXISTS" => return Assessment::read(),
+                "SET" if clickhouse::parse_set(piece).is_some() => return Assessment::read(),
+                _ => {}
+            }
+            let judged = assess_sql(piece, Dialect::Mysql);
+            let reads = matches!(
+                verb.as_str(),
+                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "EXISTS"
+            );
+            if judged.is_read_only() && !reads {
+                Assessment::new(Risk::Write, "a statement Deltos can't read")
+            } else {
+                judged
+            }
+        })
+        .fold(Assessment::read(), Assessment::max)
+}
+
+/// Without the ClickHouse driver, its SQL is judged as MySQL's.
+#[cfg(not(feature = "clickhouse"))]
+pub fn assess_clickhouse(text: &str) -> Assessment {
+    assess_sql(text, Dialect::Mysql)
 }
 
 /// Judges SQL text in `dialect`.
@@ -1063,6 +1109,45 @@ mod tests {
 
     fn my(sql: &str) -> Risk {
         assess(sql, DriverKind::Mysql).risk
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn judges_clickhouse() {
+        let judge = |t: &str| assess(t, DriverKind::Clickhouse).risk;
+        for read in [
+            "SELECT 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SHOW TABLES",
+            "EXPLAIN SELECT 1",
+            "DESCRIBE TABLE t",
+            "EXISTS TABLE t",
+            "USE shop",
+            "SET max_threads = 4",
+            "SELECT '/*', $$ */ DROP $$, `--` FROM t",
+            "SELECT 1 # comment\n",
+            "SELECT 1 /* a /* b */ DROP TABLE t */",
+        ] {
+            assert_eq!(judge(read), Risk::Read, "{read}");
+        }
+        for write in [
+            // MySQL would run what is in `/*! */`; ClickHouse skips it.
+            "/*!SELECT 1*/ BACKUP TABLE db.t TO Disk('backups', 'x')",
+            // ClickHouse nests comments, so the BACKUP is outside them.
+            "/* /* */ SELECT 1 */ BACKUP TABLE db.t TO Disk('backups', 'x')",
+            "KILL QUERY WHERE 1",
+            "CREATE TEMPORARY TABLE t (a UInt8)",
+            "SELECT 1; BACKUP TABLE t TO Disk('b', 'x')",
+            "SELECT $x$ ; $x$; INSERT INTO t VALUES (1)",
+            "SYSTEM DROP DNS CACHE",
+            "SET ROLE admin",
+            "OPTIMIZE TABLE t",
+            // ClickHouse's `WITH expression AS name` is not read; it errs towards a write.
+            "WITH 1 AS x SELECT x",
+        ] {
+            assert!(judge(write) >= Risk::Write, "{write}");
+        }
+        assert_eq!(judge("DROP TABLE t"), Risk::Remove);
     }
 
     #[test]

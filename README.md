@@ -1,7 +1,7 @@
 # Deltos
 
 A native database client for PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, MongoDB, Redis,
-Cassandra and ScyllaDB, on Windows and Linux.
+Cassandra, ScyllaDB and ClickHouse, on Windows and Linux.
 
 [![CI](https://github.com/khaodius/deltos/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/khaodius/deltos/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/khaodius/deltos?display_name=tag&sort=semver)](https://github.com/khaodius/deltos/releases/latest)
@@ -29,6 +29,7 @@ table you open. There is no browser engine inside it.
 | MongoDB                | yes               | yes       | Shell syntax | yes                    |
 | Redis and Valkey       | yes               | yes       | Commands     | yes                    |
 | Cassandra and ScyllaDB | yes               | yes       | CQL          | yes                    |
+| ClickHouse             | yes               | no        | SQL          | yes                    |
 
 DuckDB also opens data files on their own: a CSV, TSV, Parquet or JSON file, a glob such as
 `logs/*.parquet`, or a folder of them, each shown as a view and read in place, never loaded
@@ -67,7 +68,15 @@ a deleted row or overwrites a new one. Requests all go through the node you conn
 works through SSH tunnels, Docker and NAT; add the option `routing=cluster` to reach every
 node directly. TLS is not available for Cassandra yet.
 
-ClickHouse and SQL Server are next. Every driver implements the same
+ClickHouse connects over its HTTP interface (port 8123, or 8443 with TLS) and streams each
+result as it arrives, so a query of any size runs in bounded memory; Stop sends `KILL QUERY`.
+ClickHouse closes a result left unread for 30 seconds (its `http_send_timeout`), so a large
+result that stands still past that ends with a message, and running it again reads on.
+Rows are not edited in the table view, since ClickHouse changes rows through mutations that
+belong in the editor. `USE` and `SET name = value` in the editor hold for the statements that
+follow, on read-only connections too.
+
+SQL Server is next. Every driver implements the same
 contract in [`deltos-data`](crates/deltos-data), so the table view, editor and shortcuts work
 the same everywhere.
 

@@ -27,6 +27,7 @@ pub fn kind_from_url(url: &str) -> Option<DriverKind> {
         "duckdb" => Some(DriverKind::Duckdb),
         "redis" | "rediss" | "valkey" | "valkeys" => Some(DriverKind::Redis),
         "cassandra" | "scylla" | "scylladb" | "cql" => Some(DriverKind::Cassandra),
+        "clickhouse" | "clickhouses" => Some(DriverKind::Clickhouse),
         _ => file_kind(url).or((scheme == "file").then_some(DriverKind::Sqlite)),
     }
 }
@@ -102,6 +103,9 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, ConnectionConfig)> {
         if scheme == "rediss" || scheme == "valkeys" {
             config.tls = TlsMode::VerifyFull;
         }
+    }
+    if kind == DriverKind::Clickhouse && url.to_ascii_lowercase().starts_with("clickhouses://") {
+        config.tls = TlsMode::VerifyFull;
     }
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));

@@ -324,6 +324,7 @@ impl ConnectionsPanel {
             DriverKind::Mongodb => ("27017", "optional", "admin"),
             DriverKind::Redis => ("6379", "optional", "0"),
             DriverKind::Cassandra => ("9042", "optional", "keyspace, optional"),
+            DriverKind::Clickhouse => ("8123", "default", "default"),
             DriverKind::Mssql => ("1433", "sa", "master"),
             _ => ("", "", ""),
         };

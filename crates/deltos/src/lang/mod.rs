@@ -33,7 +33,8 @@ impl Default for Language {
 impl Language {
     pub fn for_kind(kind: DriverKind) -> Self {
         match kind {
-            DriverKind::Mysql => Language::Sql(Dialect::Mysql),
+            // ClickHouse quotes with backticks and escapes strings with backslashes.
+            DriverKind::Mysql | DriverKind::Clickhouse => Language::Sql(Dialect::Mysql),
             DriverKind::Sqlite => Language::Sql(Dialect::Sqlite),
             DriverKind::Mongodb => Language::Mongo,
             DriverKind::Redis => Language::Redis,

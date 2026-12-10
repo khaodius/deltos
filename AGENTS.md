@@ -31,7 +31,7 @@ A Cargo workspace. Everything is Rust, and the UI is [GPUI](https://www.gpui.rs)
 | --- | --- |
 | `crates/deltos` | The app: windows, the title bar, the panel workspace, the settings screen, and the glue between drivers, grid and UI |
 | `crates/deltos-data` | The driver contract every database driver implements: connections, schema, queries, row streams and `Value`. Change it with care; every driver follows it |
-| `crates/deltos-drivers` | The drivers: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB (database files and CSV, Parquet and JSON files), MongoDB, Redis, and Cassandra and ScyllaDB, plus the registry for drivers added at run time (`plugins`). Integration tests run against live servers in CI when the `DELTOS_TEST_*_URL` variables are set, and skip otherwise |
+| `crates/deltos-drivers` | The drivers: PostgreSQL, MySQL and MariaDB, SQLite, DuckDB (database files and CSV, Parquet and JSON files), MongoDB, Redis, Cassandra and ScyllaDB, and ClickHouse, plus the registry for drivers added at run time (`plugins`). Integration tests run against live servers in CI when the `DELTOS_TEST_*_URL` variables are set, and skip otherwise |
 | `crates/deltos-grid` | The bounded row cache and on-disk spill store behind the table view, which is what keeps memory flat on huge tables |
 | `crates/deltos-graph` | The graph view's model: where every namespace and object sits, the camera, saved views and the relation sources (foreign keys, MongoDB references). No UI code |
 | `crates/deltos-dock` | The dock layout model: splits, tabs and floating panel windows, serialized so a layout survives restarts |
@@ -87,11 +87,13 @@ cargo +1.88 check --workspace --locked    # the minimum Rust version job
   docker run -d -p 27017:27017 mongo:7
   docker run -d -p 6379:6379 redis:7
   docker run -d -p 9042:9042 -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=200M cassandra:5
+  docker run -d -p 8123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
   DELTOS_TEST_POSTGRES_URL=postgres://deltos:deltos@localhost:5432/deltos \
   DELTOS_TEST_MYSQL_URL=mysql://root:root@localhost:3306/deltos \
   DELTOS_TEST_MONGODB_URL=mongodb://localhost:27017 \
   DELTOS_TEST_REDIS_URL=redis://localhost:6379/0 \
   DELTOS_TEST_CASSANDRA_URL=cassandra://localhost:9042 \
+  DELTOS_TEST_CLICKHOUSE_URL=clickhouse://localhost:8123 \
   cargo test -p deltos-drivers
   ```
 
@@ -101,7 +103,7 @@ All are in `.github/workflows/`.
 
 | Workflow | Runs on | Does |
 | --- | --- | --- |
-| `ci.yml` | push to `main`, every PR, manual | Linux and Windows: fmt, clippy `-D warnings`, tests. A separate job checks Rust 1.88. A `drivers` job runs `cargo test -p deltos-drivers` against PostgreSQL 16, MySQL 8.4, MariaDB 11, MongoDB 7, Redis 7 and Cassandra 5 service containers. Then it builds release binaries and uploads them as artifacts. Pull requests run only the Linux check, plus the driver tests when `deltos-data`, `deltos-drivers` or `Cargo.lock` changed; Windows, Rust 1.88 and the builds run on `main`. Changes to Markdown and `docs/` alone run nothing. Compiled dependencies and apt packages are cached, and only `main` saves caches |
+| `ci.yml` | push to `main`, every PR, manual | Linux and Windows: fmt, clippy `-D warnings`, tests. A separate job checks Rust 1.88. A `drivers` job runs `cargo test -p deltos-drivers` against PostgreSQL 16, MySQL 8.4, MariaDB 11, MongoDB 7, Redis 7, Cassandra 5 and ClickHouse 25.8 service containers. Then it builds release binaries and uploads them as artifacts. Pull requests run only the Linux check, plus the driver tests when `deltos-data`, `deltos-drivers` or `Cargo.lock` changed; Windows, Rust 1.88 and the builds run on `main`. Changes to Markdown and `docs/` alone run nothing. Compiled dependencies and apt packages are cached, and only `main` saves caches |
 | `release.yml` | push to `main` that touches `Cargo.toml` or the workflow, a `v*` tag, manual | Publishes a release when the workspace version has no tag yet (details below). Restores the dependency cache CI's release build saved on `main`, so it compiles only Deltos' own crates |
 | `install-scripts.yml` | changes to `scripts/` or the AppImage script | ShellCheck and PSScriptAnalyzer, then installs the latest release on Linux (user install, `.deb`, `.rpm` on Fedora) and Windows |
 

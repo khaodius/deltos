@@ -10,7 +10,7 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["postgres", "mysql", "sqlite", "duckdb", "mongodb", "redis", "cassandra"]
+default = ["postgres", "mysql", "sqlite", "duckdb", "mongodb", "redis", "cassandra", "clickhouse"]
 postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:bytes", "tls"]
 mysql = ["dep:mysql_async"]
 sqlite = ["dep:rusqlite"]
@@ -23,6 +23,8 @@ redis = ["dep:redis", "tls"]
 # Cassandra and ScyllaDB over CQL. TLS is not offered yet: the client's rustls support
 # needs aws-lc, which the other drivers avoid.
 cassandra = ["dep:scylla", "dep:async-trait"]
+# ClickHouse over its HTTP interface.
+clickhouse = ["dep:reqwest", "dep:bytes", "dep:parking_lot", "tls"]
 # Shared rustls setup. Every driver uses the ring provider, which builds with a plain C
 # compiler on Linux, macOS and Windows MSVC and needs no system OpenSSL.
 tls = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
@@ -54,6 +56,9 @@ bson = { version = "3.1", optional = true, features = ["serde_json-1"] }
 
 scylla = { version = "1.9", optional = true, default-features = false }
 async-trait = { version = "0.1", optional = true }
+
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "stream"] }
+parking_lot = { workspace = true, optional = true }
 
 redis = { version = "1.8", optional = true, default-features = false, features = ["tokio-rustls-comp", "tls-rustls-insecure", "acl"] }
 

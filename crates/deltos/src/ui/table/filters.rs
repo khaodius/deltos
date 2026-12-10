@@ -462,6 +462,13 @@ impl TablePanel {
         if let Some(dialect) = dialect(kind) {
             return Some(sql::where_preview(dialect, &request).map_err(|e| e.to_string()));
         }
+        if kind == DriverKind::Clickhouse {
+            return Some(
+                deltos_drivers::clickhouse::where_clause(&request)
+                    .map(|w| w.trim_start().to_string())
+                    .map_err(|e| e.to_string()),
+            );
+        }
         if kind == DriverKind::Cassandra {
             let columns = self.grid.read(cx).columns().clone();
             return Some(
@@ -495,7 +502,9 @@ impl TablePanel {
                 sql::select_preview(dialect, &from, &self.preview_request(cx))
             }
             None => match self.preview(cx) {
-                Some(Ok(filter)) if kind == DriverKind::Cassandra => {
+                Some(Ok(filter))
+                    if matches!(kind, DriverKind::Cassandra | DriverKind::Clickhouse) =>
+                {
                     let from = edit::table_name(kind, &self.object);
                     let filter = if filter.is_empty() {
                         String::new()
