@@ -53,8 +53,8 @@ update manifest.
   active connection, on a separate read-only connection where the database has one, or
   TCP to the servers it names. A new version, or one that asks for more, is off until
   turned on again. Panel plugins open from the command palette and dock like any panel.
-  The interface for driver plugins is fixed in `docs/PLUGINS.md`; their connections come
-  in a later version. `examples/plugins/quick-peek` is a complete panel in Rust.
+  Driver plugins that are on are database types in the connection form, and turning one
+  off closes its connections. `examples/plugins/quick-peek` is a complete panel in Rust.
 
 ## 0.2.3 - 2026-11-26
 

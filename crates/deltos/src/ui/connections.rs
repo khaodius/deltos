@@ -46,6 +46,8 @@ enum Test {
 
 struct Form {
     kind: DriverKind,
+    /// For [`DriverKind::Plugin`], the driver plugin's id.
+    plugin: Option<String>,
     tag: ConnectionTag,
     tls: TlsMode,
     save_password: bool,
@@ -112,6 +114,7 @@ impl ConnectionsPanel {
         };
         let form = Form {
             kind: DriverKind::Postgres,
+            plugin: None,
             tag: ConnectionTag::None,
             tls: TlsMode::Prefer,
             save_password: true,
@@ -287,7 +290,10 @@ impl ConnectionsPanel {
     fn apply_url(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let text = text.trim();
         let Ok((kind, config)) = deltos_drivers::parse_url(text) else {
-            self.notice = Some("That is not a connection URL Deltos knows.".into());
+            // A plugin's connections take URLs of their own, which go to it as they are.
+            if self.form.kind != DriverKind::Plugin {
+                self.notice = Some("That is not a connection URL Deltos knows.".into());
+            }
             return false;
         };
         let lossless = url_fits_fields(kind, text, &config);
@@ -320,8 +326,24 @@ impl ConnectionsPanel {
         true
     }
 
+    /// Picks the driver plugin `id` as the connection's database type.
+    fn set_plugin(&mut self, id: String, cx: &mut Context<Self>) {
+        self.form.plugin = Some(id);
+        self.set_kind(DriverKind::Plugin, cx);
+    }
+
     fn set_kind(&mut self, kind: DriverKind, cx: &mut Context<Self>) {
         self.form.kind = kind;
+        if kind != DriverKind::Plugin {
+            self.form.plugin = None;
+        }
+        let plugin_port = self
+            .form
+            .plugin
+            .as_deref()
+            .filter(|_| kind == DriverKind::Plugin)
+            .and_then(|id| crate::plugins::find(id, cx))
+            .and_then(|p| p.manifest.driver.as_ref()?.default_port);
         let (port, user, database) = match kind {
             DriverKind::Postgres => ("5432", "postgres", "postgres"),
             DriverKind::Mysql => ("3306", "root", "optional"),
@@ -336,6 +358,7 @@ impl ConnectionsPanel {
         };
         let port: SharedString = kind
             .default_port()
+            .or(plugin_port)
             .map_or_else(|| port.into(), |p| p.to_string().into());
         self.form
             .port
@@ -460,6 +483,7 @@ impl ConnectionsPanel {
         self.form.save_password = c.save_password;
         self.form.read_only = c.read_only;
         self.form.safe_mode = c.safe_mode;
+        self.form.plugin = c.config.plugin.clone();
         self.set_kind(c.kind, cx);
         // A new connection offers a database URL that is on the clipboard.
         self.clipboard_url = (selected == Some(Selected::New))
@@ -529,7 +553,7 @@ impl ConnectionsPanel {
                 format!("{database} on {host}")
             }
             _ if url.is_empty() && !host.is_empty() => host,
-            kind => kind.label().to_owned(),
+            kind => crate::plugins::kind_name(kind, f.plugin.as_deref(), cx),
         }
     }
 
@@ -547,6 +571,9 @@ impl ConnectionsPanel {
         let url = Some(text(&f.url)).filter(|u| !u.is_empty());
         let host = text(&f.host);
         let database = text(&f.database);
+        if f.kind == DriverKind::Plugin && f.plugin.is_none() {
+            return Err("Choose a database type.".into());
+        }
         if url.is_none() && f.kind == DriverKind::Sqlite && database.is_empty() {
             return Err("Give the path of the database file.".into());
         }
@@ -557,7 +584,8 @@ impl ConnectionsPanel {
                     .map_err(|_| format!("“{p}” is not an SSH port number."))?,
             ),
         };
-        let tunnel = f.ssh_enabled && !f.kind.is_file();
+        // A plugin may reach only the servers its manifest names, not the tunnel's port.
+        let tunnel = f.ssh_enabled && !f.kind.is_file() && f.kind != DriverKind::Plugin;
         if tunnel && text(&f.ssh_host).is_empty() {
             return Err("Give the SSH host, or turn the SSH tunnel off.".into());
         }
@@ -588,10 +616,7 @@ impl ConnectionsPanel {
             Some(Selected::Saved(id)) => id.clone(),
             _ => settings.new_connection_id(&name),
         };
-        // The form has no field for it; an edited plugin connection keeps its own.
-        let plugin = settings
-            .connection(&id)
-            .and_then(|c| c.config.plugin.clone());
+        let plugin = f.plugin.clone().filter(|_| f.kind == DriverKind::Plugin);
         Ok(SavedConnection {
             id,
             name,
@@ -716,8 +741,19 @@ impl ConnectionsPanel {
         };
         self.test = Some(Test::Running);
         let kind = saved.kind;
-        // A saved connection tests with its saved passwords when the fields are empty.
-        let filled = matches!(self.selected, Some(Selected::Saved(_)))
+        // A saved connection tests with its saved passwords when the fields are empty,
+        // unless the form now points it at another driver plugin.
+        let same = self
+            .state
+            .read(cx)
+            .saved_or_unsaved(&saved.id)
+            .is_none_or(|old| {
+                crate::plugins::same_driver(
+                    (old.kind, old.config.plugin.as_deref()),
+                    (saved.kind, saved.config.plugin.as_deref()),
+                )
+            });
+        let filled = (matches!(self.selected, Some(Selected::Saved(_))) && same)
             .then(|| fill_secrets(saved.clone(), cx));
         let config = saved.config;
         cx.spawn(async move |this, cx| {
@@ -795,7 +831,12 @@ impl ConnectionsPanel {
                 (
                     c.id.clone(),
                     c.name.clone().into(),
-                    format!("{} · {}", c.kind.label(), target).into(),
+                    format!(
+                        "{} · {}",
+                        crate::plugins::kind_name(c.kind, c.config.plugin.as_deref(), cx),
+                        target
+                    )
+                    .into(),
                     c.tag,
                     c.read_only,
                 )
@@ -958,13 +999,40 @@ impl ConnectionsPanel {
     }
 
     /// One tile per database this build can open; the selected one is lit.
+    /// The database types to choose from: the built-in drivers, then the driver plugins
+    /// that are on. A connection's plugin that is off still shows, marked so.
     fn kind_tiles(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut tiles: Vec<(DriverKind, Option<String>, SharedString)> =
+            deltos_drivers::available()
+                .into_iter()
+                .map(|kind| (kind, None, short_label(kind).into()))
+                .collect();
+        let plugins = deltos_drivers::plugins::list();
+        if let Some(id) = self.form.plugin.as_ref()
+            && !plugins.iter().any(|p| &p.id == id)
+        {
+            let name = crate::plugins::kind_name(DriverKind::Plugin, Some(id), cx);
+            tiles.push((
+                DriverKind::Plugin,
+                Some(id.clone()),
+                format!("{name} (off)").into(),
+            ));
+        }
+        tiles.extend(
+            plugins
+                .into_iter()
+                .map(|p| (DriverKind::Plugin, Some(p.id), p.label.into())),
+        );
         let mut row = div().flex().flex_wrap().gap(px(6.));
-        for kind in deltos_drivers::available() {
-            let on = kind == self.form.kind;
+        for (kind, plugin, label) in tiles {
+            let on = kind == self.form.kind && plugin == self.form.plugin;
+            let id = match &plugin {
+                Some(id) => format!("kind-plugin-{id}"),
+                None => format!("kind-{}", kind.label()),
+            };
             row = row.child(
                 div()
-                    .id(SharedString::from(format!("kind-{}", kind.label())))
+                    .id(SharedString::from(id))
                     .flex_1()
                     .min_w(px(118.))
                     .h(t.s(30.))
@@ -999,10 +1067,13 @@ impl ConnectionsPanel {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(short_label(kind)),
+                            .child(label),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_kind(kind, cx);
+                        match plugin.clone() {
+                            Some(id) => this.set_plugin(id, cx),
+                            None => this.set_kind(kind, cx),
+                        }
                         this.edited(cx);
                     })),
             );
@@ -1349,7 +1420,8 @@ impl ConnectionsPanel {
                 .child(note(text, c))
                 .children(hint.map(|h| note(h.into(), t.text_muted)))
         });
-        let tunnel = f.ssh_enabled && !file;
+        let no_ssh = file || f.kind == DriverKind::Plugin;
+        let tunnel = f.ssh_enabled && !no_ssh;
         let ssh_section = self.ssh_section(t, window, cx);
         let f = &self.form;
         let saved_id = match &selected {
@@ -1628,7 +1700,7 @@ impl ConnectionsPanel {
                             field(&f.mongo_ca_file, t, window, cx).into_any_element(),
                         ))
                     })
-                    .when(!file, |el| el.child(ssh_section))
+                    .when(!no_ssh, |el| el.child(ssh_section))
                     .when(saved_id.is_some() && !unsaved, |el| {
                         el.child(row(
                             "",

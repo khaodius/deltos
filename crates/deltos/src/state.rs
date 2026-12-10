@@ -241,11 +241,38 @@ impl AppState {
         f(&mut self.settings);
         self.settings.sanitize();
         crate::federation::connections_changed(&self.settings.connections);
+        self.sync_driver_plugins(cx);
         self.rebuild_theme(cx);
         cx.emit(StateEvent::Settings);
         cx.notify();
         cx.refresh_windows();
         self.save_settings(cx);
+    }
+
+    /// Registers the driver plugins that are on and closes the connections of those
+    /// turned off, so a plugin's access ends when the person takes it away.
+    pub fn sync_driver_plugins(&mut self, cx: &mut Context<Self>) {
+        let dropped = crate::plugins::sync_drivers(&self.settings.plugins, cx);
+        if dropped.is_empty() {
+            return;
+        }
+        // DuckDB's `deltos()` keeps idle sessions of saved connections, plugin ones too.
+        deltos_drivers::federation::forget_all();
+        let ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.kind == DriverKind::Plugin
+                    && s.config
+                        .plugin
+                        .as_ref()
+                        .is_some_and(|p| dropped.contains(p))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for id in ids {
+            self.disconnect(&id, cx);
+        }
     }
 
     /// Changes settings that no view draws from, such as the saved layout, without a
@@ -338,6 +365,17 @@ impl AppState {
         let ssh_secret = conn.config.ssh.secret.clone();
         let id = conn.id.clone();
         let keep = conn.save_password;
+        // A password kept for one driver does not go to a plugin, or to another one.
+        let moved = self.settings.connection(&id).is_some_and(|old| {
+            !crate::plugins::same_driver(
+                (old.kind, old.config.plugin.as_deref()),
+                (conn.kind, conn.config.plugin.as_deref()),
+            )
+        });
+        // Gone before anything can connect with it; this is rare, so it can block.
+        if moved && let Err(e) = deltos_settings::secrets::delete_password(&id) {
+            tracing::warn!("could not remove the kept password: {e}");
+        }
         // An open session shows the new name and tag at once. Read-only takes a
         // reconnect, which the form does.
         if let Some(open) = self.session_mut(&id) {
@@ -431,10 +469,33 @@ impl AppState {
         self.connecting.insert(id.clone(), ConnectState::Connecting);
         cx.emit(StateEvent::Sessions);
         let tried = config.clone();
+        let drops = crate::plugins::drops();
         let attempt = open_connection(saved.kind, config, cx);
         cx.spawn(async move |this, cx| {
             let result = attempt.await;
             this.update(cx, |this, cx| match result {
+                Ok(opened)
+                    if saved.kind == DriverKind::Plugin && crate::plugins::drops() != drops =>
+                {
+                    // Its plugin was turned off or changed while it opened.
+                    let (conn, tunnel) = (opened.conn, opened.tunnel);
+                    cx.global::<Net>().spawn(async move {
+                        conn.close().await;
+                        drop(conn);
+                        if let Some(tunnel) = tunnel.and_then(Arc::into_inner) {
+                            tunnel.close().await;
+                        }
+                    });
+                    this.password_answers.remove(&id);
+                    this.connecting.insert(
+                        id.clone(),
+                        ConnectState::Failed(
+                            "Its plugin was turned off or changed while connecting.".into(),
+                        ),
+                    );
+                    cx.emit(StateEvent::Sessions);
+                    cx.notify();
+                }
                 Ok(opened) => {
                     this.connecting.remove(&id);
                     if let Some(remember) = this.password_answers.remove(&id)
@@ -732,12 +793,20 @@ impl AppState {
                     id.to_owned(),
                     ConnectState::Notice("SSH is back, reconnecting the database…".into()),
                 );
+                let drops = crate::plugins::drops();
                 let attempt = connect_driver(kind, config, cx);
                 let id = id.to_owned();
                 cx.spawn(async move |this, cx| {
                     let result = attempt.await;
                     this.update(cx, |this, cx| {
                         match result {
+                            Ok(conn)
+                                if kind == DriverKind::Plugin
+                                    && crate::plugins::drops() != drops =>
+                            {
+                                cx.global::<Net>().spawn(async move { conn.close().await });
+                                this.disconnect(&id, cx);
+                            }
                             Ok(conn) => {
                                 this.connecting.remove(&id);
                                 if let Some(s) = this.session_mut(&id) {
@@ -1037,7 +1106,9 @@ async fn connect_on_runtime(
 ) -> Result<Arc<dyn Connection>, String> {
     let Some(driver) = deltos_drivers::driver_for(kind, config) else {
         return Err(match (kind, config.plugin.as_deref()) {
-            (DriverKind::Plugin, Some(id)) => format!("The plugin {id} is not installed."),
+            (DriverKind::Plugin, Some(id)) => {
+                format!("The plugin {id} is not installed, or is off in Settings > Plugins.")
+            }
             (DriverKind::Plugin, None) => "This connection names no plugin.".to_owned(),
             _ => format!("{} is not supported in this build yet.", kind.label()),
         });
@@ -1206,6 +1277,7 @@ pub fn init(
             system_dark: system_is_dark(cx),
         };
         state.rebuild_theme(cx);
+        state.sync_driver_plugins(cx);
         if demo {
             state.open_demo(cx);
         }

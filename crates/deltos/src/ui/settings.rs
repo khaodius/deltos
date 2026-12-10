@@ -2055,7 +2055,7 @@ impl SettingsPanel {
                 reach.push("Nothing outside its sandbox".into());
             }
             let pending = (m.kind == PluginKind::Driver)
-                .then_some("Driver plugins can be turned on, but their connections are not offered yet in this version.");
+                .then_some("When on, it is a database type in the connection form. Turning it off closes its connections.");
             let (id, grants) = (m.id.clone(), crate::plugins::asks(p));
             let w = cx.entity().downgrade();
             g = g.child(

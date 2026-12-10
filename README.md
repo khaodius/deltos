@@ -237,10 +237,10 @@ only when you run it, with the usual confirmations.
 
 ## Plugins
 
-Add panels as WebAssembly plugins; database drivers have their interface fixed and arrive
-in a later version. Each plugin runs in a sandbox with a cap on memory and work, stays off
+Add panels and database drivers as WebAssembly plugins. Each plugin runs in a sandbox with a cap on memory and work, stays off
 until you turn it on in Settings > Plugins, and reaches only what its manifest asks for:
-read-only queries on the active connection, or TCP to the servers it names. See [docs/PLUGINS.md](docs/PLUGINS.md) and the example in `examples/plugins`.
+read-only queries on the active connection, or TCP to the servers it names. A driver
+plugin that is on is offered as a database type when you add a connection. See [docs/PLUGINS.md](docs/PLUGINS.md) and the example in `examples/plugins`.
 
 ## Install
 
