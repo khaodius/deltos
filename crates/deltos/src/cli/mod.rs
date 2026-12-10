@@ -101,7 +101,7 @@ Import:
 
 Every command:
   -y, --yes              run statements that Deltos would ask about in the app: on a
-                         staging or production connection, writes and imports; and
+                         connection in safe mode, writes and imports; and
                          anywhere, DROP, TRUNCATE and UPDATE or DELETE without WHERE
   --accept-host-key      trust an SSH server not yet in known_hosts
   DELTOS_PASSWORD, DELTOS_SSH_SECRET
@@ -766,7 +766,7 @@ fn import(args: &Args, settings: &Settings) -> Done {
             if args.flag("truncate") {
                 " and emptying the table first"
             } else {
-                ", a staging or production connection,"
+                ", a connection in safe mode,"
             }
         )));
     }

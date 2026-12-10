@@ -185,7 +185,7 @@ pub fn assess_sql(text: &str, dialect: Dialect) -> Assessment {
 // ---- tokens ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// A keyword or a plain name.
     Word,
     /// A string, a quoted name, a number, a parameter or an operator.
@@ -198,16 +198,16 @@ enum Kind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Token<'a> {
-    kind: Kind,
-    text: &'a str,
+pub(crate) struct Token<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) text: &'a str,
     /// Parentheses around the token. An opening parenthesis has the depth outside it, and
     /// so does its closing one.
-    depth: u32,
+    pub(crate) depth: u32,
 }
 
 impl Token<'_> {
-    fn is(&self, word: &str) -> bool {
+    pub(crate) fn is(&self, word: &str) -> bool {
         self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
     }
 }
@@ -223,7 +223,7 @@ fn is_word_byte(b: u8) -> bool {
 /// setting: in MySQL as plain characters (`NO_BACKSLASH_ESCAPES`, and `"` names under
 /// `ANSI_QUOTES`), in PostgreSQL as escapes in every string
 /// (`standard_conforming_strings = off`).
-fn tokenize(sql: &str, dialect: Dialect, other_escapes: bool) -> Vec<Token<'_>> {
+pub(crate) fn tokenize(sql: &str, dialect: Dialect, other_escapes: bool) -> Vec<Token<'_>> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut pos = 0;

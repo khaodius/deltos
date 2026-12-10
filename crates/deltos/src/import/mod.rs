@@ -63,6 +63,7 @@ impl Imported {
                 tag: ConnectionTag::None,
                 save_password: true,
                 read_only: false,
+                safe_mode: deltos_settings::SafeMode::Auto,
             },
             folder: None,
             unsupported: None,

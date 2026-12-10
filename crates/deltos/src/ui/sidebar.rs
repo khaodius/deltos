@@ -183,6 +183,19 @@ impl ObjectsPanel {
                     format!("SELECT * FROM {qualified} LIMIT 100;")
                 };
                 if browsable {
+                    let (state, sid, object) = (this.clone(), sid.clone(), object.clone());
+                    items.push(MenuItem::new("Compare rows with…", move |_, cx| {
+                        let side = crate::ui::compare::Side::at(
+                            sid.clone(),
+                            object.namespace.clone(),
+                            Some(object.name.clone()),
+                        );
+                        state.update(cx, |s, cx| {
+                            s.compare(crate::ui::compare::Mode::Data, Some(side), cx)
+                        });
+                    }));
+                }
+                if browsable {
                     let (state, sid, text) = (this.clone(), sid.clone(), select.clone());
                     items.push(MenuItem::new("New query on this table", move |_, cx| {
                         let kind = PanelKind::Query {
@@ -236,6 +249,16 @@ impl ObjectsPanel {
                     let focus = deltos_graph::Focus::Namespace { path: p6.clone() };
                     state.update(cx, |s, cx| s.show_in_graph(&s6, focus, cx));
                 }));
+                // A PostgreSQL database holds schemas; those are what compare.
+                if !(kind == deltos_data::DriverKind::Postgres && path.len() < 2) {
+                    let (state, s7, p7) = (this.clone(), sid.clone(), path.clone());
+                    items.push(MenuItem::new("Compare schema with…", move |_, cx| {
+                        let side = crate::ui::compare::Side::at(s7.clone(), p7.clone(), None);
+                        state.update(cx, |s, cx| {
+                            s.compare(crate::ui::compare::Mode::Schema, Some(side), cx)
+                        });
+                    }));
+                }
                 // A PostgreSQL database holds schemas; tables go in those.
                 // Only drivers with a DDL flavor can build one.
                 if edit::speaks_sql(kind)

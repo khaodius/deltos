@@ -294,7 +294,7 @@ pub struct ObjectEntry {
 }
 
 /// A result or table column.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     /// The type as the database names it (`int4`, `varchar(255)`, `objectId`).
@@ -321,7 +321,7 @@ impl Column {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Index {
     pub name: String,
     pub columns: Vec<String>,
@@ -333,7 +333,7 @@ pub struct Index {
     pub constraint: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<String>,
@@ -345,7 +345,7 @@ pub struct ForeignKey {
 
 /// What a foreign key does to referencing rows when the referenced row is deleted or its
 /// key changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ForeignKeyAction {
     #[default]
     NoAction,
@@ -394,7 +394,9 @@ impl ForeignKeyAction {
 }
 
 /// The structure of one object, for the structure tab and the right-hand info panel.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// It serializes so a schema can be saved as a snapshot and compared later.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ObjectInfo {
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,

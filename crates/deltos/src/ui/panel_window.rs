@@ -92,6 +92,11 @@ impl Render for PanelWindow {
             .settings
             .appearance
             .custom_title_bar;
+        let environment = {
+            let ws = self.workspace.read(cx);
+            ws.window_connection(id, cx)
+                .and_then(|c| crate::safety::Environment::of(ws.state.read(cx), &c))
+        };
         let press_ws = self.workspace.clone();
         let dock_ws = self.workspace.clone();
         let close_ws = self.workspace.clone();
@@ -158,6 +163,7 @@ impl Render for PanelWindow {
                 ))
             });
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -183,6 +189,7 @@ impl Render for PanelWindow {
                     )),
             )
             .when(own_bar, |el| el.child(title_bar::resize_grips(window)))
+            .children(crate::ui::environment::frame(environment.as_ref(), &t))
             .child(crate::ui::transfer::overlay(cx))
     }
 }

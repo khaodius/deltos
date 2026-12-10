@@ -664,6 +664,10 @@ impl Render for Root {
             .when(custom_bar, |el| {
                 el.child(ui::title_bar::resize_grips(window))
             })
+            .children(ui::environment::frame(
+                self.shown_environment(cx).as_ref(),
+                &t,
+            ))
             .child(self.palette.clone())
             .child(ui::transfer::overlay(cx))
             .when(asking, |el| {

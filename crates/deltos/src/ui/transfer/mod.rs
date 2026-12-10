@@ -622,7 +622,7 @@ pub const DELIMITERS: [(&str, u8); 4] = [
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Safety {
     pub environment: Option<Environment>,
-    /// "Confirm every write on production" is on: an import there is confirmed too.
+    /// "Confirm every write in safe mode" is on: an import there is confirmed too.
     pub confirm_writes: bool,
 }
 
@@ -660,7 +660,7 @@ impl Safety {
         self.environment.as_ref().map(|e| e.name.clone())
     }
 
-    /// The environment, when it is staging or production.
+    /// The environment, when it is in safe mode.
     pub fn sensitive(&self) -> Option<&Environment> {
         self.environment.as_ref().filter(|e| e.is_sensitive())
     }
