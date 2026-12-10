@@ -17,7 +17,7 @@ use deltos_data::{
     Result, RowEdit, RowStream, Value,
 };
 use deltos_drivers::classify::{self, Risk};
-use deltos_settings::{ConnectionTag, Data};
+use deltos_settings::{ConnectionTag, Data, SafeMode};
 use futures::future::BoxFuture;
 
 use crate::state::AppState;
@@ -29,35 +29,41 @@ pub struct Environment {
     pub kind: DriverKind,
     pub tag: ConnectionTag,
     pub read_only: bool,
+    pub safe_mode: SafeMode,
 }
 
 impl Environment {
     /// The open session `id`, or the saved connection when it is not open.
+    ///
+    /// Safe mode is read from the saved connection even while it is open, so switching it
+    /// takes effect at once. A changed tag, like a changed name, waits for the next
+    /// connect.
     pub fn of(state: &AppState, id: &str) -> Option<Self> {
+        let saved = state.saved_or_unsaved(id);
+        let safe_mode = saved.map_or(SafeMode::Auto, |c| c.safe_mode);
         if let Some(s) = state.session(id) {
             return Some(Self {
                 name: s.name.clone(),
                 kind: s.kind,
                 tag: s.tag,
                 read_only: s.read_only,
+                safe_mode,
             });
         }
-        state.saved_or_unsaved(id).map(|c| Self {
+        saved.map(|c| Self {
             name: c.name.clone(),
             kind: c.kind,
             tag: c.tag,
             read_only: c.read_only,
+            safe_mode,
         })
     }
 
-    /// Staging and production: where a mistake costs the most.
+    /// Whether the connection is in safe mode: by default staging and production, where
+    /// a mistake costs the most, or wherever the connection turns it on.
     pub fn is_sensitive(&self) -> bool {
-        is_sensitive(self.tag)
+        self.safe_mode.is_on(self.tag)
     }
-}
-
-pub fn is_sensitive(tag: ConnectionTag) -> bool {
-    matches!(tag, ConnectionTag::Staging | ConnectionTag::Production)
 }
 
 /// A statement held back until the person confirms it.
@@ -73,8 +79,9 @@ pub struct Confirm {
 ///
 /// - Everywhere, with "Confirm destructive statements" on: `UPDATE` and `DELETE` without
 ///   `WHERE`, `DROP` and `TRUNCATE`.
-/// - On staging and production, also `ALTER`, and with "Confirm every write on
-///   production" on, any statement that is not a read.
+/// - In safe mode (staging and production unless the connection says otherwise), also
+///   `ALTER`, and with "Confirm every write in safe mode" on, any statement that is not
+///   a read.
 ///
 /// A read-only connection asks nothing: it refuses the statement itself.
 pub fn confirmation(statement: &str, env: Option<&Environment>, data: &Data) -> Option<String> {
@@ -474,6 +481,7 @@ mod tests {
             kind: DriverKind::Postgres,
             tag,
             read_only: false,
+            safe_mode: SafeMode::Auto,
         }
     }
 
@@ -545,5 +553,27 @@ mod tests {
             ..p
         };
         assert!(confirmation("DROP TABLE t", Some(&read_only), &data).is_none());
+    }
+
+    #[test]
+    fn safe_mode_overrides_the_tag() {
+        let data = Data::default();
+        let insert = "INSERT INTO t VALUES (1)";
+        let on = Environment {
+            safe_mode: SafeMode::On,
+            ..env(ConnectionTag::Development)
+        };
+        assert!(on.is_sensitive());
+        assert!(confirmation(insert, Some(&on), &data).is_some());
+        assert!(confirmation("ALTER TABLE t ADD b int", Some(&on), &data).is_some());
+        let off = Environment {
+            safe_mode: SafeMode::Off,
+            ..env(ConnectionTag::Production)
+        };
+        assert!(!off.is_sensitive());
+        assert!(confirmation(insert, Some(&off), &data).is_none());
+        // Statements that touch every row or remove things are still asked about.
+        assert!(confirmation("DELETE FROM t", Some(&off), &data).is_some());
+        assert!(confirmation("DROP TABLE t", Some(&off), &data).is_some());
     }
 }

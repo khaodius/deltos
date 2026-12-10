@@ -33,6 +33,7 @@ use gpui::{
 };
 
 use crate::state::{AppState, StateEvent};
+use crate::ui::compare::ComparePanel;
 use crate::ui::connections::ConnectionsPanel;
 use crate::ui::graph::GraphPanel;
 use crate::ui::history::HistoryPanel;
@@ -71,6 +72,7 @@ pub enum PanelView {
     Graph(Entity<GraphPanel>),
     Watch(Entity<WatchPanel>),
     Monitor(Entity<MonitorPanel>),
+    Compare(Entity<ComparePanel>),
 }
 
 impl PanelView {
@@ -88,6 +90,7 @@ impl PanelView {
             PanelView::Graph(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Watch(v) => AnyView::from(v.clone()).cached(full),
             PanelView::Monitor(v) => AnyView::from(v.clone()).cached(full),
+            PanelView::Compare(v) => AnyView::from(v.clone()).cached(full),
         }
     }
 
@@ -104,6 +107,7 @@ impl PanelView {
             PanelView::Graph(_) => "Graph".into(),
             PanelView::Watch(v) => v.read(cx).title(),
             PanelView::Monitor(v) => v.read(cx).title(cx),
+            PanelView::Compare(_) => "Compare".into(),
         }
     }
 
@@ -120,6 +124,7 @@ impl PanelView {
             PanelView::Graph(_) => Icon::Graph,
             PanelView::Watch(_) => Icon::Pulse,
             PanelView::Monitor(_) => Icon::Gauge,
+            PanelView::Compare(_) => Icon::Columns,
         }
     }
 
@@ -144,6 +149,7 @@ impl PanelView {
             PanelView::Graph(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Watch(v) => Some(v.read(cx).focus_handle(cx)),
             PanelView::Monitor(v) => Some(v.read(cx).focus_handle(cx)),
+            PanelView::Compare(v) => Some(v.read(cx).focus_handle(cx)),
             _ => None,
         }
     }
@@ -303,6 +309,7 @@ impl Workspace {
             StateEvent::ToggleGraph => {
                 this.toggle_graph(cx);
             }
+            StateEvent::Compare { mode, source } => this.compare(*mode, source.clone(), cx),
             _ => {}
         })];
         let mut this = Self {
@@ -376,6 +383,7 @@ impl Workspace {
                 let connection = connection.clone();
                 PanelView::Monitor(cx.new(|cx| MonitorPanel::new(state, connection, cx)))
             }
+            PanelKind::Compare => PanelView::Compare(cx.new(|cx| ComparePanel::new(state, cx))),
         }
     }
 
@@ -694,6 +702,25 @@ impl Workspace {
     pub fn refresh_active(&mut self, cx: &mut Context<Self>) {
         if let Some(PanelView::Table(t)) = self.active_document().and_then(|p| self.views.get(&p)) {
             t.clone().update(cx, |t, cx| t.refresh(cx));
+        }
+    }
+
+    // ---- comparing ---------------------------------------------------------------------
+
+    /// Opens the Compare panel in `mode`, with `source` as its source side when given.
+    pub fn compare(
+        &mut self,
+        mode: crate::ui::compare::Mode,
+        source: Option<crate::ui::compare::Side>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open(PanelKind::Compare, true, cx);
+        let panel = self.views.values().find_map(|v| match v {
+            PanelView::Compare(c) => Some(c.clone()),
+            _ => None,
+        });
+        if let Some(panel) = panel {
+            panel.update(cx, |p, cx| p.start(mode, source, cx));
         }
     }
 
@@ -1716,14 +1743,25 @@ impl Workspace {
 
     /// The title for panel window `id`: its active panel.
     pub fn window_title(&self, id: WindowId, cx: &App) -> SharedString {
-        let tree = self.layout.dock.window(id).map(|f| &f.tree);
-        let active = tree.and_then(|t| match &t.root {
-            Some(Node::Stack(s)) => s.active_panel(),
-            _ => t.panels().first().copied(),
-        });
-        active
+        self.window_front(id)
             .and_then(|p| self.views.get(&p))
             .map_or_else(|| "Deltos".into(), |v| v.title(cx))
+    }
+
+    /// The connection of the panel in front in the floating window `id`, for its safe
+    /// mode border.
+    pub fn window_connection(&self, id: WindowId, cx: &App) -> Option<String> {
+        self.window_front(id)
+            .and_then(|p| self.views.get(&p))
+            .and_then(|v| v.connection(cx))
+    }
+
+    fn window_front(&self, id: WindowId) -> Option<PanelId> {
+        let tree = self.layout.dock.window(id).map(|f| &f.tree);
+        tree.and_then(|t| match &t.root {
+            Some(Node::Stack(s)) => s.active_panel(),
+            _ => t.panels().first().copied(),
+        })
     }
 }
 

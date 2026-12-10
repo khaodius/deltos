@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use deltos_data::{Connection, ConnectionConfig, DriverKind};
-use deltos_settings::{ConnectionTag, SavedConnection, Settings};
+use deltos_settings::{ConnectionTag, SafeMode, SavedConnection, Settings};
 
 use crate::link;
 use crate::net::Net;
@@ -26,6 +26,7 @@ pub struct Target {
     pub config: ConnectionConfig,
     pub tag: ConnectionTag,
     pub read_only: bool,
+    pub safe_mode: SafeMode,
     /// The keychain entry, for a saved connection that keeps its password.
     keychain: Option<String>,
     demo: bool,
@@ -38,6 +39,7 @@ impl Target {
             kind: self.kind,
             tag: self.tag,
             read_only: self.read_only,
+            safe_mode: self.safe_mode,
         }
     }
 
@@ -48,6 +50,7 @@ impl Target {
             config: c.config.clone(),
             tag: c.tag,
             read_only: c.read_only,
+            safe_mode: c.safe_mode,
             keychain: c.save_password.then(|| c.id.clone()),
             demo: false,
         }
@@ -73,6 +76,7 @@ pub fn resolve(spec: &str, settings: &Settings) -> Result<Target, String> {
             config: ConnectionConfig::default(),
             tag: ConnectionTag::Local,
             read_only: false,
+            safe_mode: SafeMode::Auto,
             keychain: None,
             demo: true,
         });
@@ -97,6 +101,7 @@ pub fn resolve(spec: &str, settings: &Settings) -> Result<Target, String> {
         config: parsed.config,
         tag: ConnectionTag::None,
         read_only: false,
+        safe_mode: SafeMode::Auto,
         keychain: None,
         demo: false,
     })

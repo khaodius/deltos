@@ -56,6 +56,11 @@ pub enum StateEvent {
     },
     /// Shows the graph on where the person is, or goes back from it.
     ToggleGraph,
+    /// Opens the Compare panel, with a source side when one is given.
+    Compare {
+        mode: crate::ui::compare::Mode,
+        source: Option<crate::ui::compare::Side>,
+    },
 }
 
 /// One namespace in a connection's object tree, with its objects once they are listed.
@@ -203,6 +208,16 @@ impl AppState {
     }
 
     /// Asks the workspace to show the graph on where the person is, or to go back.
+    /// Opens the Compare panel in `mode`, starting from `source` when given.
+    pub fn compare(
+        &mut self,
+        mode: crate::ui::compare::Mode,
+        source: Option<crate::ui::compare::Side>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(StateEvent::Compare { mode, source });
+    }
+
     pub fn toggle_graph(&mut self, cx: &mut Context<Self>) {
         cx.emit(StateEvent::ToggleGraph);
     }
@@ -520,6 +535,7 @@ impl AppState {
             tag: ConnectionTag::None,
             save_password: false,
             read_only: false,
+            safe_mode: deltos_settings::SafeMode::Auto,
         };
         let config = saved.config.clone();
         let id = saved.id.clone();

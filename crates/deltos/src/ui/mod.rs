@@ -2,6 +2,7 @@
 
 pub mod aside;
 pub mod color_picker;
+pub mod compare;
 pub mod completion;
 pub mod connections;
 pub mod dock;

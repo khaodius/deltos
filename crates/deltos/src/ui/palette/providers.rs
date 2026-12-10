@@ -292,6 +292,27 @@ fn actions(s: &Sources, out: &mut Vec<PaletteItem>) {
         "Show or hide the history",
         move |_, cx| ws.update(cx, |w, cx| w.toggle(PanelKind::History, cx)),
     ));
+    for (id, title, mode) in [
+        (
+            "action:compare-schemas",
+            "Compare schemas",
+            crate::ui::compare::Mode::Schema,
+        ),
+        (
+            "action:compare-data",
+            "Compare table data",
+            crate::ui::compare::Mode::Data,
+        ),
+    ] {
+        let ws = s.workspace.clone();
+        out.push(PaletteItem::new(
+            id,
+            Kind::Action,
+            Icon::Columns,
+            title,
+            move |_, cx| ws.update(cx, |w, cx| w.compare(mode, None, cx)),
+        ));
+    }
     let ws = s.workspace.clone();
     out.push(PaletteItem::new(
         "action:connections",
@@ -606,7 +627,7 @@ fn saved_queries(s: &Sources, out: &mut Vec<PaletteItem>) {
         let app = s.state.clone();
         out.push(
             PaletteItem::new(id, Kind::SavedQuery, Icon::Code, title, move |_, cx| {
-                crate::snippets::open(&app, &snippet, cx)
+                crate::snippets::open_or_ask(&app, &snippet, cx)
             })
             .search(format!("saved query {detail}"))
             .detail(detail),
