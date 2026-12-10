@@ -1,6 +1,11 @@
 //! Statements that ran, newest first, and the saved queries. Both lists can be searched
 //! and narrowed to the active connection. Clicking a statement or a saved query opens it
 //! in a new query tab; nothing runs until asked.
+//!
+//! The search takes words and "quoted phrases", all of which must match, in the
+//! statement, the saved query's name or the connection's name. `is:failed` keeps the
+//! statements that failed. A saved query with `{{name}}` placeholders asks for their
+//! values before it opens.
 
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +16,7 @@ use gpui::{
 };
 
 use crate::history_file;
-use crate::snippets::{self, Snippet};
+use crate::snippets::{self, Placeholder, Snippet};
 use crate::state::{AppState, HistoryEntry, StateEvent};
 use crate::theme::{Theme, theme};
 use crate::ui::icons::Icon;
@@ -41,6 +46,56 @@ struct Rename {
     _sub: Subscription,
 }
 
+/// The values asked for before a saved query with placeholders opens.
+struct Fill {
+    snippet: Rc<Snippet>,
+    /// Typed at the cursor of the last query editor, rather than opened in a new tab.
+    insert: bool,
+    fields: Vec<(Placeholder, Entity<TextInput>)>,
+    _subs: Vec<Subscription>,
+}
+
+/// A search, read into what every match must have.
+#[derive(Debug, Default, PartialEq)]
+struct Search {
+    /// Lowercase words and phrases.
+    terms: Vec<String>,
+    failed: bool,
+}
+
+impl Search {
+    fn parse(text: &str) -> Self {
+        let mut out = Self::default();
+        let mut rest = text.trim();
+        while !rest.is_empty() {
+            let term;
+            if let Some(after) = rest.strip_prefix('"') {
+                let end = after.find('"').unwrap_or(after.len());
+                term = &after[..end];
+                rest = after.get(end + 1..).unwrap_or("");
+            } else {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                term = &rest[..end];
+                rest = &rest[end..];
+            }
+            rest = rest.trim_start();
+            if term.eq_ignore_ascii_case("is:failed") {
+                out.failed = true;
+            } else if !term.trim().is_empty() {
+                out.terms.push(term.to_lowercase());
+            }
+        }
+        out
+    }
+
+    /// Whether every term is in one of `fields`.
+    fn matches(&self, fields: &[&str]) -> bool {
+        self.terms
+            .iter()
+            .all(|term| fields.iter().any(|f| contains(f, term)))
+    }
+}
+
 pub struct HistoryPanel {
     state: Entity<AppState>,
     search: Entity<TextInput>,
@@ -53,12 +108,15 @@ pub struct HistoryPanel {
     /// The saved query whose menu is open.
     menu: Option<String>,
     renaming: Option<Rename>,
+    filling: Option<Fill>,
+    /// The form was opened without a window at hand; the next render focuses it.
+    focus_fill: bool,
     _subs: Vec<Subscription>,
 }
 
 impl HistoryPanel {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search", cx));
+        let search = cx.new(|cx| TextInput::new("Search: words, \"a phrase\", is:failed", cx));
         let mut subs = vec![
             cx.subscribe(&state, |this, _, e, cx| match e {
                 StateEvent::History | StateEvent::ActiveSession => {
@@ -78,7 +136,10 @@ impl HistoryPanel {
             }),
         ];
         if let Some(store) = snippets::store(cx) {
-            subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
+            subs.push(cx.observe(&store, |this, _, cx| {
+                this.take_fill_request(cx);
+                cx.notify();
+            }));
         }
         let mut this = Self {
             state,
@@ -89,9 +150,13 @@ impl HistoryPanel {
             clearing: false,
             menu: None,
             renaming: None,
+            filling: None,
+            focus_fill: false,
             _subs: subs,
         };
         this.refilter(cx);
+        // A panel opened to ask for a saved query's values.
+        this.take_fill_request(cx);
         this
     }
 
@@ -103,20 +168,34 @@ impl HistoryPanel {
         }
     }
 
-    fn needle(&self, cx: &App) -> String {
-        self.search.read(cx).text().trim().to_lowercase()
+    fn query(&self, cx: &App) -> Search {
+        Search::parse(self.search.read(cx).text())
     }
 
     fn refilter(&mut self, cx: &App) {
-        let needle = self.needle(cx);
+        let search = self.query(cx);
         let connection = self.connection(cx);
-        let history = &self.state.read(cx).history;
-        let rows = history
+        let s = self.state.read(cx);
+        // Connection names by id, looked up once rather than per entry.
+        let mut names: std::collections::HashMap<&str, String> = Default::default();
+        if !search.terms.is_empty() {
+            for e in &s.history {
+                names
+                    .entry(e.connection.as_str())
+                    .or_insert_with(|| self.connection_name(&e.connection, cx));
+            }
+        }
+        let rows = s
+            .history
             .iter()
             .enumerate()
             .rev()
             .filter(|(_, e)| connection.as_deref().is_none_or(|c| e.connection == c))
-            .filter(|(_, e)| contains(&e.statement, &needle))
+            .filter(|(_, e)| !search.failed || e.error.is_some())
+            .filter(|(_, e)| {
+                let name = names.get(e.connection.as_str()).map_or("", String::as_str);
+                search.matches(&[&e.statement, name])
+            })
             .map(|(i, _)| i)
             .collect();
         self.rows = Rc::new(rows);
@@ -134,7 +213,179 @@ impl HistoryPanel {
         self.clearing = false;
         self.menu = None;
         self.renaming = None;
+        self.filling = None;
         cx.notify();
+    }
+
+    /// Opens a saved query, or types it at the cursor with `insert`, first asking for the
+    /// values of its placeholders when it has any.
+    fn use_snippet(
+        &mut self,
+        snippet: Rc<Snippet>,
+        insert: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_fill(snippet, insert, cx);
+        self.focus_fill(window, cx);
+    }
+
+    /// Puts the focus in the first field of the form, when there is one.
+    fn focus_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, first)) = self.filling.as_ref().and_then(|f| f.fields.first()) {
+            window.focus(&first.focus_handle(cx));
+        }
+        self.focus_fill = false;
+    }
+
+    /// Asks for a saved query that was opened elsewhere, such as from the command palette.
+    fn take_fill_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(snippet) = snippets::take_fill_request(cx) {
+            self.tab = Tab::Saved;
+            self.start_fill(Rc::new(snippet), false, cx);
+            self.focus_fill = true;
+        }
+    }
+
+    /// [`Self::use_snippet`] without the focus, which needs the window.
+    fn start_fill(&mut self, snippet: Rc<Snippet>, insert: bool, cx: &mut Context<Self>) {
+        self.menu = None;
+        let wanted = snippets::placeholders(&snippet.text);
+        if wanted.is_empty() {
+            self.filling = None;
+            finish_snippet(&self.state, &snippet, insert, cx);
+            cx.notify();
+            return;
+        }
+        let mut fields = Vec::with_capacity(wanted.len());
+        let mut subs = Vec::with_capacity(wanted.len());
+        for p in wanted {
+            let input = cx.new(|cx| {
+                let mut i = TextInput::new("Value", cx);
+                // Without a default the field starts with the placeholder itself, so
+                // a query that only looks like it has placeholders opens unchanged.
+                let start = if p.default.is_empty() {
+                    format!("{{{{{}}}}}", p.name)
+                } else {
+                    p.default.clone()
+                };
+                i.set_text(start, cx);
+                i.select_everything(cx);
+                i
+            });
+            subs.push(cx.subscribe(&input, |this, _, e, cx| match e {
+                InputEvent::Submit => this.apply_fill(cx),
+                InputEvent::Cancel => {
+                    this.filling = None;
+                    cx.notify();
+                }
+                InputEvent::Changed => {}
+            }));
+            fields.push((p, input));
+        }
+        self.filling = Some(Fill {
+            snippet,
+            insert,
+            fields,
+            _subs: subs,
+        });
+        cx.notify();
+    }
+
+    /// Puts the typed values into the saved query and opens or inserts it.
+    fn apply_fill(&mut self, cx: &mut Context<Self>) {
+        let Some(fill) = self.filling.take() else {
+            return;
+        };
+        let values: Vec<(String, String)> = fill
+            .fields
+            .iter()
+            .map(|(p, input)| (p.name.clone(), input.read(cx).text().to_owned()))
+            .collect();
+        let filled = Snippet {
+            text: snippets::fill(&fill.snippet.text, &values),
+            ..(*fill.snippet).clone()
+        };
+        finish_snippet(&self.state, &filled, fill.insert, cx);
+        cx.notify();
+    }
+
+    fn fill_form(
+        &self,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let fill = self.filling.as_ref()?;
+        let mut form = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(8.))
+            .bg(t.surface_alt)
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .text_size(t.small_size)
+                    .text_color(t.text_muted)
+                    .child(format!("Values for {}", fill.snippet.name)),
+            );
+        for (p, input) in &fill.fields {
+            form = form.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(96.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(t.mono_font.clone())
+                            .text_size(t.small_size)
+                            .text_color(t.text)
+                            .child(p.name.clone()),
+                    )
+                    .child(div().flex_1().min_w_0().child(field(input, t, window, cx))),
+            );
+        }
+        let action = if fill.insert { "Insert" } else { "Open" };
+        Some(
+            form.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(t.small_size)
+                            .text_color(t.text_faint)
+                            .child("Values go in as typed; quote text yourself."),
+                    )
+                    .child(
+                        button("fill-cancel", "Cancel", ButtonStyle::Ghost, t)
+                            .h(t.s(22.))
+                            .px(px(8.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filling = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("fill-apply", action, ButtonStyle::Primary, t)
+                            .h(t.s(22.))
+                            .px(px(8.))
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_fill(cx))),
+                    ),
+            )
+            .into_any_element(),
+        )
     }
 
     fn connection_name(&self, id: &str, cx: &App) -> String {
@@ -326,13 +577,20 @@ impl HistoryPanel {
 
     /// The saved queries shown: those of the active connection or all, that match.
     fn saved(&self, cx: &App) -> Vec<Snippet> {
-        let needle = self.needle(cx);
+        let search = self.query(cx);
         let list = match self.connection(cx) {
             Some(c) => snippets::snippets_for(Some(&c), cx),
             None => snippets::all_snippets(cx),
         };
         list.into_iter()
-            .filter(|s| contains(&s.name, &needle) || contains(&s.text, &needle))
+            .filter(|s| {
+                let scope = s
+                    .connection
+                    .as_deref()
+                    .map(|c| self.connection_name(c, cx))
+                    .unwrap_or_default();
+                search.matches(&[&s.name, &s.text, &scope])
+            })
             .collect()
     }
 
@@ -390,7 +648,6 @@ impl HistoryPanel {
             .filter(|r| r.id == snippet.id)
             .map(|r| (r.input.clone(), r.error.clone()));
         let menu_open = self.menu.as_deref() == Some(snippet.id.as_str());
-        let state = self.state.clone();
         let snip = Rc::new(snippet);
         let name: AnyElement = match renaming {
             Some((input, error)) => div()
@@ -437,7 +694,8 @@ impl HistoryPanel {
         };
         let s2 = snip.clone();
         let s3 = snip.clone();
-        let state3 = self.state.clone();
+        let w_open = cx.entity().downgrade();
+        let w_insert = w_open.clone();
         div()
             .id(("saved", ix))
             .group("saved-row")
@@ -451,7 +709,13 @@ impl HistoryPanel {
             .border_color(t.grid_line)
             .cursor_pointer()
             .hover(|s| s.bg(t.hover))
-            .on_click(move |_, _, cx| snippets::open(&state, &s2, cx))
+            .on_click(move |_, window, cx| {
+                w_open
+                    .update(cx, |this, cx| {
+                        this.use_snippet(s2.clone(), false, window, cx)
+                    })
+                    .ok();
+            })
             .child(
                 div()
                     .flex_1()
@@ -482,9 +746,13 @@ impl HistoryPanel {
                     .invisible()
                     .group_hover("saved-row", |s| s.visible())
                     .tooltip(|_, cx| Tooltip::view("Insert at the cursor of the last query", cx))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        insert_or_open(&state3, &s3, cx);
+                        w_insert
+                            .update(cx, |this, cx| {
+                                this.use_snippet(s3.clone(), true, window, cx)
+                            })
+                            .ok();
                     }),
             )
             .child(more)
@@ -499,8 +767,8 @@ impl HistoryPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let weak = cx.entity().downgrade();
-        let state = self.state.clone();
-        let state2 = self.state.clone();
+        let w_open = weak.clone();
+        let w_insert = weak.clone();
         let (s1, s2, s3, s4) = (
             snippet.clone(),
             snippet.clone(),
@@ -510,11 +778,19 @@ impl HistoryPanel {
         let w_rename = weak.clone();
         let w_close = weak.clone();
         let items = vec![
-            MenuItem::new("Open in a new tab", move |_, cx| {
-                snippets::open(&state, &s1, cx)
+            MenuItem::new("Open in a new tab", move |window, cx| {
+                w_open
+                    .update(cx, |this, cx| {
+                        this.use_snippet(s1.clone(), false, window, cx)
+                    })
+                    .ok();
             }),
-            MenuItem::new("Insert at cursor", move |_, cx| {
-                insert_or_open(&state2, &s2, cx)
+            MenuItem::new("Insert at cursor", move |window, cx| {
+                w_insert
+                    .update(cx, |this, cx| {
+                        this.use_snippet(s2.clone(), true, window, cx)
+                    })
+                    .ok();
             }),
             MenuItem::new("Copy text", move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(s3.text.clone()))
@@ -553,9 +829,10 @@ impl HistoryPanel {
     }
 }
 
-/// Types the snippet into the query editor used last, or opens it when there is none.
-fn insert_or_open(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
-    if !snippets::insert_at_cursor(&snippet.text, cx) {
+/// Opens the snippet in a new tab, or with `insert` types it into the query editor used
+/// last, opening it when there is none.
+fn finish_snippet(state: &Entity<AppState>, snippet: &Snippet, insert: bool, cx: &mut App) {
+    if !insert || !snippets::insert_at_cursor(&snippet.text, cx) {
         snippets::open(state, snippet, cx);
     }
 }
@@ -746,10 +1023,18 @@ fn civil(days: i64) -> (i64, u32, u32) {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
+        if self.focus_fill {
+            self.focus_fill(window, cx);
+        }
         let header = self.header(&t, window, cx);
         let list = match self.tab {
             Tab::History => self.history_list(&t, cx),
             Tab::Saved => self.saved_list(&t, window, cx),
+        };
+        // Above the list, so it stays in view whichever query asked for it.
+        let fill = match self.tab {
+            Tab::Saved => self.fill_form(&t, window, cx),
+            Tab::History => None,
         };
         div()
             .size_full()
@@ -757,6 +1042,7 @@ impl Render for HistoryPanel {
             .flex()
             .flex_col()
             .child(header)
+            .children(fill)
             .child(list)
     }
 }
@@ -773,6 +1059,19 @@ mod tests {
         assert!(!contains("abc", "abcd"));
         assert!(contains("Größe", "größe"));
         assert!(!contains("select", "delete"));
+    }
+
+    #[test]
+    fn searches_by_every_term() {
+        let s = Search::parse(r#"  orders "order by"   IS:FAILED Main "#);
+        assert_eq!(s.terms, ["orders", "order by", "main"]);
+        assert!(s.failed);
+        assert!(s.matches(&["SELECT * FROM orders ORDER BY id", "Main DB"]));
+        assert!(!s.matches(&["SELECT * FROM orders", "Main DB"]));
+        assert!(Search::parse("").matches(&["anything"]));
+        assert!(Search::parse("\"").terms.is_empty());
+        assert_eq!(Search::parse("\"open phrase").terms, ["open phrase"]);
+        assert_eq!(Search::parse("é \"ü x\"").terms, ["é", "ü x"]);
     }
 
     #[test]

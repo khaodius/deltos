@@ -3,7 +3,7 @@
 //! the settings file.
 
 use deltos_data::{ConnectionConfig, DriverKind, SshAuth, SshTunnel, TlsMode};
-use deltos_settings::{ConnectionTag, PanelKind, SavedConnection};
+use deltos_settings::{ConnectionTag, PanelKind, SafeMode, SavedConnection};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, MouseButton, Render,
     SharedString, Subscription, Window, div, prelude::*, px,
@@ -49,6 +49,7 @@ struct Form {
     tls: TlsMode,
     save_password: bool,
     read_only: bool,
+    safe_mode: SafeMode,
     name: Entity<TextInput>,
     url: Entity<TextInput>,
     host: Entity<TextInput>,
@@ -112,6 +113,7 @@ impl ConnectionsPanel {
             tls: TlsMode::Prefer,
             save_password: true,
             read_only: false,
+            safe_mode: SafeMode::Auto,
             name: input("My database", cx),
             url: input("Paste a connection URL to fill in the form", cx),
             host: input("localhost", cx),
@@ -448,6 +450,7 @@ impl ConnectionsPanel {
         self.form.tls = c.config.tls;
         self.form.save_password = c.save_password;
         self.form.read_only = c.read_only;
+        self.form.safe_mode = c.safe_mode;
         self.set_kind(c.kind, cx);
         // A new connection offers a database URL that is on the clipboard.
         self.clipboard_url = (selected == Some(Selected::New))
@@ -602,6 +605,7 @@ impl ConnectionsPanel {
             tag: f.tag,
             save_password: f.save_password,
             read_only: f.read_only,
+            safe_mode: f.safe_mode,
         })
     }
 
@@ -1270,6 +1274,12 @@ impl ConnectionsPanel {
         );
         let save_pw = f.save_password;
         let read_only = f.read_only;
+        let safe_mode = f.safe_mode;
+        let safe_on = safe_mode.is_on(f.tag);
+        let data = &self.state.read(cx).settings.data;
+        let (confirm_writes, confirm_destructive) =
+            (data.confirm_production_writes, data.confirm_destructive);
+        let weak_safe = cx.entity().downgrade();
         let masked = f.password.read(cx).is_masked();
         let kind = f.kind;
         let test_line = self.test.clone().map(|test| {
@@ -1426,6 +1436,53 @@ impl ConnectionsPanel {
                                         "Only reads run. Edits and writes are refused."
                                     } else {
                                         "Refuse edits and every statement that writes."
+                                    }),
+                            )
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "Safe mode",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(segmented(
+                                "conn-safe-mode",
+                                &SafeMode::ALL.map(|m| (m.label(), m)),
+                                safe_mode,
+                                move |mode, _, cx| {
+                                    weak_safe
+                                        .update(cx, |this, cx| {
+                                            this.form.safe_mode = mode;
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                },
+                                t,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(t.small_size)
+                                    .text_color(t.text_muted)
+                                    .whitespace_normal()
+                                    .child(match (safe_mode, safe_on, confirm_writes) {
+                                        (SafeMode::Auto, false, _) => {
+                                            "Off for this tag. Staging and Production turn it on."
+                                        }
+                                        (_, false, _) => {
+                                            "Only statements that drop, truncate or touch every row are confirmed."
+                                        }
+                                        (_, true, true) => {
+                                            "A colored border, and every write and ALTER is confirmed. UPDATE and DELETE offer a dry run."
+                                        }
+                                        (_, true, false) if confirm_destructive => {
+                                            "A colored border, and ALTER is confirmed. Settings → Data can confirm every write too."
+                                        }
+                                        (_, true, false) => {
+                                            "A colored border. Confirmations are off in Settings → Data."
+                                        }
                                     }),
                             )
                             .into_any_element(),

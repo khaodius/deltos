@@ -520,6 +520,7 @@ impl AppState {
             tag: ConnectionTag::None,
             save_password: false,
             read_only: false,
+            safe_mode: deltos_settings::SafeMode::Auto,
         };
         let config = saved.config.clone();
         let id = saved.id.clone();

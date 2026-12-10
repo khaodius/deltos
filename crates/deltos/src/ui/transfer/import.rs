@@ -1732,6 +1732,7 @@ mod tests {
                 kind: DriverKind::Postgres,
                 tag,
                 read_only,
+                safe_mode: deltos_settings::SafeMode::Auto,
             }),
             confirm_writes: true,
         }
@@ -1751,7 +1752,7 @@ mod tests {
             let asked = prod.confirmation(write).unwrap_or_default();
             assert!(asked.contains("Production · Main"), "{asked}");
         }
-        // "Confirm every write on production" off: an import that only adds rows goes
+        // "Confirm every write in safe mode" off: an import that only adds rows goes
         // ahead, the rest still asks.
         let relaxed = Safety {
             confirm_writes: false,

@@ -53,6 +53,9 @@ pub struct SnippetStore {
     write: Option<Task<()>>,
     /// The query editor used last, for "insert at cursor".
     last_editor: Option<WeakEntity<Editor>>,
+    /// A saved query with placeholders opened from elsewhere, such as the command
+    /// palette, for the History panel to ask for its values.
+    fill_request: Option<Snippet>,
 }
 
 struct Snippets(Entity<SnippetStore>);
@@ -68,6 +71,7 @@ pub fn start(paths: Option<&Paths>, cx: &mut App) {
         loaded: path.is_none(),
         write: None,
         last_editor: None,
+        fill_request: None,
     });
     cx.set_global(Snippets(store.clone()));
     let Some(path) = path else {
@@ -335,6 +339,89 @@ pub fn snippets_for(connection: Option<&str>, cx: &App) -> Vec<Snippet> {
     })
 }
 
+/// A value a saved query asks for when it is opened or inserted: `{{name}}`, or
+/// `{{name:default}}` with the value the field starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placeholder {
+    pub name: String,
+    pub default: String,
+}
+
+/// One `{{...}}` in the text: its byte range, name and default.
+fn scan(text: &str) -> Vec<(std::ops::Range<usize>, &str, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text
+        .get(from..)
+        .and_then(|t| t.find("{{"))
+        .map(|i| from + i)
+    {
+        let body_start = open + 2;
+        let Some(close) = text
+            .get(body_start..)
+            .and_then(|t| t.find("}}"))
+            .map(|i| body_start + i)
+        else {
+            break;
+        };
+        let body = &text[body_start..close];
+        let (name, default) = match body.split_once(':') {
+            Some((n, d)) => (n.trim(), d),
+            None => (body.trim(), ""),
+        };
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !default.contains('\n')
+            && !default.contains('{');
+        if valid {
+            out.push((open..close + 2, name, default));
+            from = close + 2;
+        } else {
+            // Not a placeholder: look again from the next brace, so `{{{a}}}` still finds
+            // `{{a}}`.
+            from = open + 1;
+        }
+    }
+    out
+}
+
+/// The placeholders in `text`, each name once, in the order they first appear. The
+/// first default given for a name is its default.
+pub fn placeholders(text: &str) -> Vec<Placeholder> {
+    let mut out: Vec<Placeholder> = Vec::new();
+    for (_, name, default) in scan(text) {
+        match out.iter_mut().find(|p| p.name == name) {
+            Some(p) if p.default.is_empty() => p.default = default.to_owned(),
+            Some(_) => {}
+            None => out.push(Placeholder {
+                name: name.to_owned(),
+                default: default.to_owned(),
+            }),
+        }
+    }
+    out
+}
+
+/// `text` with each placeholder replaced by its value from `values`, as typed: nothing
+/// is quoted, so the value goes into the editor exactly as it will run. A name missing
+/// from `values` keeps its placeholder.
+pub fn fill(text: &str, values: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, name, _) in scan(text) {
+        if let Some((_, v)) = values.iter().find(|(n, _)| n == name) {
+            out.push_str(&text[last..range.start]);
+            out.push_str(v);
+            last = range.end;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Opens `snippet` in a new query tab, on its connection or else the active one.
 pub fn open(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
     let connection = snippet
@@ -346,6 +433,26 @@ pub fn open(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
         text: snippet.text.clone(),
     };
     state.update(cx, |s, cx| s.open(kind, true, cx));
+}
+
+/// Opens `snippet`, first asking for the values of its placeholders when it has any: the
+/// History panel opens and asks. For places that can't ask themselves.
+pub fn open_or_ask(state: &Entity<AppState>, snippet: &Snippet, cx: &mut App) {
+    let Some(store) = store(cx).filter(|_| !placeholders(&snippet.text).is_empty()) else {
+        open(state, snippet, cx);
+        return;
+    };
+    store.update(cx, |s, cx| {
+        s.fill_request = Some(snippet.clone());
+        cx.notify();
+    });
+    state.update(cx, |s, cx| s.open(PanelKind::History, true, cx));
+}
+
+/// Takes the saved query waiting for its values, if there is one.
+pub fn take_fill_request(cx: &mut App) -> Option<Snippet> {
+    let store = store(cx).filter(|s| s.read(cx).fill_request.is_some())?;
+    store.update(cx, |s, _| s.fill_request.take())
 }
 
 /// Remembers the query editor used last, for [`insert_at_cursor`].
@@ -379,6 +486,53 @@ pub fn insert_at_cursor(text: &str, cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_placeholders() {
+        let text = "SELECT * FROM orders WHERE status = '{{status:new}}' AND id > {{ min_id }} \
+                    AND status <> '{{status}}' LIMIT {{limit:100}}";
+        let p = placeholders(text);
+        let names: Vec<_> = p
+            .iter()
+            .map(|p| (p.name.as_str(), p.default.as_str()))
+            .collect();
+        assert_eq!(names, [("status", "new"), ("min_id", ""), ("limit", "100")]);
+        let filled = fill(
+            text,
+            &[
+                ("status".into(), "paid".into()),
+                ("min_id".into(), "7".into()),
+                ("limit".into(), "5".into()),
+            ],
+        );
+        assert_eq!(
+            filled,
+            "SELECT * FROM orders WHERE status = 'paid' AND id > 7 \
+                    AND status <> 'paid' LIMIT 5"
+        );
+    }
+
+    #[test]
+    fn leaves_other_braces_alone() {
+        for text in [
+            "db.c.find({a: {$gt: 1}})",
+            "db.c.aggregate([{$match: {}}])",
+            "{{}}",
+            "{{1abc}}",
+            "{{a b}}",
+            "{{a",
+            "{{a:x\ny}}",
+            "select '{{'",
+            "é{{é}}",
+        ] {
+            assert!(placeholders(text).is_empty(), "{text}");
+            assert_eq!(fill(text, &[("a".into(), "z".into())]), text);
+        }
+        assert_eq!(placeholders("{{{a}}}")[0].name, "a");
+        assert_eq!(fill("{{{a}}}", &[("a".into(), "z".into())]), "{z}");
+        // Names not given keep their placeholder.
+        assert_eq!(fill("{{a}} {{b}}", &[("a".into(), "1".into())]), "1 {{b}}");
+    }
 
     fn snippet(id: &str, name: &str, connection: Option<&str>) -> Snippet {
         Snippet {
@@ -482,6 +636,7 @@ mod tests {
             loaded: true,
             write: None,
             last_editor: None,
+            fill_request: None,
         };
         let mut again = snippet("", "daily", None);
         again.text = "select 2".into();
