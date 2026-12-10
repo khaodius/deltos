@@ -181,6 +181,7 @@ pub const PROVIDERS: &[Provider] = &[
     objects,
     saved_queries,
     crate::ui::layouts::provider,
+    crate::ui::workspaces::provider,
     tasks,
     settings_pages,
 ];
@@ -320,6 +321,7 @@ fn actions(s: &Sources, out: &mut Vec<PaletteItem>) {
         "Connections",
         move |_, cx| ws.update(cx, |w, cx| w.open(PanelKind::Connections, true, cx)),
     ));
+    watch_and_monitor(s, out);
     let ws = s.workspace.clone();
     out.push(
         PaletteItem::new(
@@ -331,6 +333,106 @@ fn actions(s: &Sources, out: &mut Vec<PaletteItem>) {
         )
         .search("objects search"),
     );
+}
+
+/// Opening a watch (empty, or on the statement at the query editor's cursor) and a
+/// monitor for each open connection that has one.
+fn watch_and_monitor(s: &Sources, out: &mut Vec<PaletteItem>) {
+    let state = s.app_state();
+    let active = state.active.clone();
+    let ws = s.workspace.clone();
+    let connection = active.clone();
+    out.push(
+        PaletteItem::new(
+            "action:new-watch",
+            Kind::Action,
+            Icon::Pulse,
+            "New watch",
+            move |window, cx| open_watch(&ws, connection.clone(), String::new(), window, cx),
+        )
+        .search("live refresh sparkline poll metric"),
+    );
+    let front = s.ws().active_document().and_then(|p| s.ws().view(p));
+    if let Some(PanelView::Query(q)) = front {
+        let q = q.read(s.cx);
+        let statement = q.statement_at_cursor(s.cx);
+        let detail = statement.clone();
+        if !statement.trim().is_empty() {
+            let ws = s.workspace.clone();
+            let connection = q.connection_id().map(str::to_owned);
+            out.push(
+                PaletteItem::new(
+                    "action:watch-statement",
+                    Kind::Action,
+                    Icon::Pulse,
+                    "Watch the statement at the cursor",
+                    move |window, cx| {
+                        open_watch(&ws, connection.clone(), statement.clone(), window, cx)
+                    },
+                )
+                .detail(first_line(&detail).unwrap_or_default())
+                .search("live refresh sparkline poll metric"),
+            );
+        }
+    }
+    for session in &state.sessions {
+        if !deltos_drivers::monitor::supports(session.kind) {
+            continue;
+        }
+        let ws = s.workspace.clone();
+        let id = session.id.clone();
+        out.push(
+            PaletteItem::new(
+                format!("action:monitor:{id}"),
+                Kind::Action,
+                Icon::Gauge,
+                format!("Monitor {}", session.name),
+                move |_, cx| {
+                    ws.update(cx, |w, cx| {
+                        w.open(
+                            PanelKind::Monitor {
+                                connection: id.clone(),
+                            },
+                            true,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .search("server sessions processes locks slow queries kill activity"),
+        );
+    }
+}
+
+/// Opens a watch on `statement`, with the cursor in its field when it is empty.
+fn open_watch(
+    ws: &Entity<Workspace>,
+    connection: Option<String>,
+    statement: String,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    let empty = statement.trim().is_empty();
+    let kind = PanelKind::Watch {
+        connection,
+        statement: statement.trim().to_owned(),
+        interval: 5,
+    };
+    ws.update(cx, |w, cx| {
+        // Watches keep their statement in the layout only every few seconds; bring it up
+        // to date so an open watch on this statement is found.
+        w.sync_query_text(cx);
+        w.open(kind, true, cx)
+    });
+    if empty
+        && let Some(PanelView::Watch(v)) = ws
+            .read(cx)
+            .active_document()
+            .and_then(|p| ws.read(cx).view(p))
+            .cloned()
+    {
+        v.read(cx).focus_statement(window, cx);
+    }
 }
 
 /// The first line of a query, shortened, to tell query tabs apart.

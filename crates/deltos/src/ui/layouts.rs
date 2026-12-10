@@ -4,7 +4,8 @@
 //! closes tool panels; it never closes a table or a query.
 
 use deltos_settings::{
-    BUILT_IN_PRESETS, LayoutPreset, PRESET_LIMIT, PanelKind, PresetPanel, Settings, unique_name,
+    BUILT_IN_PRESETS, LayoutPreset, PRESET_LIMIT, PanelKind, PresetPanel, SavedWorkspace, Settings,
+    unique_name,
 };
 use gpui::{
     App, AppContext, Context, Entity, Focusable, Global, IntoElement, Render, SharedString,
@@ -18,6 +19,7 @@ use crate::ui::palette::providers::{Kind, PaletteItem, Sources, show_settings};
 use crate::ui::settings::{Section, gap, group, toggle_row};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::workspace::{PanelView, Workspace};
+use crate::ui::workspaces;
 use crate::ui::{ButtonStyle, MenuItem, Tooltip, button, field, icon_button, menu};
 
 /// The workspace presets apply to, for views that only hold the app state.
@@ -203,6 +205,16 @@ pub fn manage(workspace: &Entity<Workspace>, focus_name: bool, window: &mut Wind
     }
 }
 
+/// Opens Settings at the Workspace page with the cursor in the new workspace's name.
+pub fn manage_workspaces(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let Some(settings) = show_settings(workspace, Section::Workspace, cx) else {
+        return;
+    };
+    let page = settings.read(cx).layouts_page();
+    let input = page.read(cx).workspace_name.clone();
+    window.focus(&input.focus_handle(cx));
+}
+
 /// The palette's layout items: every preset, and saving the current arrangement.
 pub fn provider(s: &Sources, out: &mut Vec<PaletteItem>) {
     for preset in all(&s.app_state().settings) {
@@ -275,21 +287,38 @@ impl Render for LayoutMenu {
                 }));
             }
             items.push(MenuItem::separator());
+            let workspaces = workspaces::all(&state.read(cx).settings);
+            for w in workspaces {
+                let (ws, name) = (self.workspace.clone(), w.name.clone());
+                items.push(
+                    MenuItem::new(w.name.clone(), move |_, cx| {
+                        workspaces::open(&ws, &name, cx)
+                    })
+                    .detail(workspaces::summary(w, state.read(cx))),
+                );
+            }
+            let ws = self.workspace.clone();
+            items.push(MenuItem::new(
+                "Save the current workspace…",
+                move |window, cx| manage_workspaces(&ws, window, cx),
+            ));
+            items.push(MenuItem::separator());
             let ws = self.workspace.clone();
             items.push(MenuItem::new(
                 "Save the current layout…",
                 move |window, cx| manage(&ws, true, window, cx),
             ));
             let ws = self.workspace.clone();
-            items.push(MenuItem::new("Manage layouts…", move |window, cx| {
-                manage(&ws, false, window, cx)
-            }));
+            items.push(MenuItem::new(
+                "Manage layouts and workspaces…",
+                move |window, cx| manage(&ws, false, window, cx),
+            ));
             let weak = cx.entity().downgrade();
             // Placed under the button's bottom edge, so the menu opens below it.
             el = el.child(div().absolute().top_full().left_0().child(menu(
                 "layout-menu-list",
                 items,
-                200.,
+                240.,
                 move |_, cx| {
                     weak.update(cx, |this, cx| {
                         this.open = false;
@@ -314,13 +343,26 @@ pub struct LayoutsPage {
     /// The preset whose menu is open.
     menu: Option<String>,
     note: Option<SharedString>,
+    /// The name of a workspace to save.
+    pub workspace_name: Entity<TextInput>,
+    /// The workspace being renamed, and its field.
+    renaming_workspace: Option<(String, Entity<TextInput>, Subscription)>,
+    /// The workspace whose menu is open.
+    workspace_menu: Option<String>,
+    workspace_note: Option<SharedString>,
     _subs: Vec<Subscription>,
 }
 
 impl LayoutsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| TextInput::new("Name", cx));
+        let workspace_name = cx.new(|cx| TextInput::new("Name", cx));
         let subs = vec![
+            cx.subscribe(&workspace_name, |this, _, e, cx| match e {
+                InputEvent::Submit => this.save_workspace(cx),
+                InputEvent::Cancel => this.workspace_name.update(cx, |i, cx| i.clear(cx)),
+                InputEvent::Changed => {}
+            }),
             cx.subscribe(&name, |this, _, e, cx| match e {
                 InputEvent::Submit => this.save(cx),
                 InputEvent::Cancel => this.name.update(cx, |i, cx| i.clear(cx)),
@@ -334,6 +376,10 @@ impl LayoutsPage {
             renaming: None,
             menu: None,
             note: None,
+            workspace_name,
+            renaming_workspace: None,
+            workspace_menu: None,
+            workspace_note: None,
             _subs: subs,
         }
     }
@@ -351,6 +397,158 @@ impl LayoutsPage {
             Err(e) => e.into(),
         });
         cx.notify();
+    }
+
+    fn save_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = current_workspace(cx) else {
+            return;
+        };
+        let typed = self.workspace_name.read(cx).text().to_owned();
+        self.workspace_note = Some(match workspaces::save_current(&ws, &typed, cx) {
+            Ok(name) => {
+                self.workspace_name.update(cx, |i, cx| i.clear(cx));
+                format!("Saved as “{name}”.").into()
+            }
+            Err(e) => e.into(),
+        });
+        cx.notify();
+    }
+
+    fn start_workspace_rename(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            let mut i = TextInput::new("Name", cx);
+            i.set_text(name.clone(), cx);
+            i.select_everything(cx);
+            i
+        });
+        let sub = cx.subscribe(&input, |this, input, e, cx| match e {
+            InputEvent::Submit => {
+                if let Some((old, _, _)) = this.renaming_workspace.take() {
+                    let new = input.read(cx).text().to_owned();
+                    workspaces::rename(&this.state, &old, &new, cx);
+                }
+                cx.notify();
+            }
+            InputEvent::Cancel => {
+                this.renaming_workspace = None;
+                cx.notify();
+            }
+            InputEvent::Changed => {}
+        });
+        window.focus(&input.focus_handle(cx));
+        self.renaming_workspace = Some((name, input, sub));
+        self.workspace_menu = None;
+        cx.notify();
+    }
+
+    fn workspace_row(
+        &self,
+        ix: usize,
+        saved: &SavedWorkspace,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = theme(cx).clone();
+        let renaming = self
+            .renaming_workspace
+            .as_ref()
+            .filter(|(n, _, _)| *n == saved.name)
+            .map(|(_, input, _)| input.clone());
+        let title = match renaming {
+            Some(input) => field(&input, &t, window, cx).w_full().into_any_element(),
+            None => div()
+                .text_size(t.ui_size)
+                .text_color(t.text)
+                .child(saved.name.clone())
+                .into_any_element(),
+        };
+        let detail = workspaces::summary(saved, self.state.read(cx));
+        let name = saved.name.clone();
+        let open_button = button(("workspace-open", ix), "Open", ButtonStyle::Secondary, &t)
+            .on_click(move |_, _, cx| {
+                if let Some(ws) = current_workspace(cx) {
+                    workspaces::open(&ws, &name, cx);
+                }
+            });
+        let name = saved.name.clone();
+        let open = self.workspace_menu.as_deref() == Some(saved.name.as_str());
+        let button = icon_button(("workspace-more", ix), Icon::More, &t)
+            .when(open, |el| el.bg(t.hover).text_color(t.text))
+            .when(!open, |el| el.tooltip(|_, cx| Tooltip::view("More", cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.workspace_menu = Some(name.clone());
+                cx.notify();
+            }));
+        let mut more = div().relative().child(button);
+        if open {
+            let weak = cx.entity().downgrade();
+            let (n1, n2, n3) = (saved.name.clone(), saved.name.clone(), saved.name.clone());
+            let (w1, w2) = (weak.clone(), weak.clone());
+            let state = self.state.clone();
+            let items = vec![
+                MenuItem::new("Replace with what is open", move |_, cx| {
+                    if let Some(ws) = current_workspace(cx) {
+                        workspaces::update(&ws, &n1, cx);
+                    }
+                }),
+                MenuItem::new("Rename", move |window, cx| {
+                    let name = n2.clone();
+                    w1.update(cx, |this, cx| this.start_workspace_rename(name, window, cx))
+                        .ok();
+                }),
+                MenuItem::separator(),
+                MenuItem::new("Delete", move |_, cx| workspaces::delete(&state, &n3, cx)).danger(),
+            ];
+            more = more.child(div().absolute().top_full().left_0().child(menu(
+                "workspace-more-menu",
+                items,
+                220.,
+                move |_, cx| {
+                    w2.update(cx, |this, cx| {
+                        this.workspace_menu = None;
+                        cx.notify();
+                    })
+                    .ok();
+                },
+                &t,
+            )));
+        }
+        div()
+            .min_h(t.s(40.))
+            .py(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(t.grid_line)
+            .child(
+                icon(Icon::Columns)
+                    .size(px(13.))
+                    .flex_none()
+                    .text_color(t.text_faint),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(title)
+                    .child(
+                        div()
+                            .text_size(t.small_size)
+                            .text_color(t.text_faint)
+                            .child(detail),
+                    ),
+            )
+            .child(open_button)
+            .child(div().w(t.s(22.)).flex_none().child(more))
     }
 
     fn start_rename(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,12 +753,52 @@ impl Render for LayoutsPage {
                 .text_color(t.text_muted)
                 .child(n)
         });
+        let saved_workspaces = workspaces::all(&self.state.read(cx).settings).to_vec();
+        let mut kept = group("Workspaces", &t).child(
+            div()
+                .pb(px(6.))
+                .text_size(t.small_size)
+                .text_color(t.text_faint)
+                .child(
+                    "A workspace keeps everything that is open: tabs, query text, panel \
+                     windows where they sit on each screen, and the connections. Opening one \
+                     puts it in place of what is open; tables with staged changes and query \
+                     tabs with text no workspace has stay.",
+                ),
+        );
+        for (ix, w) in saved_workspaces.iter().enumerate() {
+            kept = kept.child(self.workspace_row(ix, w, window, cx));
+        }
+        let save_workspace = div()
+            .pt(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(field(&self.workspace_name, &t, window, cx).flex_1())
+            .child(
+                button(
+                    "workspace-save",
+                    "Save what is open",
+                    ButtonStyle::Primary,
+                    &t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_workspace(cx))),
+            );
+        let workspace_note = self.workspace_note.clone().map(|n| {
+            div()
+                .pt(px(6.))
+                .text_size(t.small_size)
+                .text_color(t.text_muted)
+                .child(n)
+        });
         div()
             .flex()
             .flex_col()
             .child(session)
             .child(gap())
             .child(list.child(save).children(note))
+            .child(gap())
+            .child(kept.child(save_workspace).children(workspace_note))
     }
 }
 

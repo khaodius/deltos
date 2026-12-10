@@ -1,5 +1,6 @@
 //! Views, and the small components they share.
 
+pub mod aside;
 pub mod color_picker;
 pub mod compare;
 pub mod completion;
@@ -16,6 +17,7 @@ pub mod icons;
 pub mod import;
 pub mod inspector;
 pub mod layouts;
+pub mod monitor;
 pub mod motion;
 pub mod palette;
 pub mod panel_window;
@@ -38,7 +40,9 @@ pub mod text_input;
 pub mod title_bar;
 pub mod transfer;
 pub mod tsv;
+pub mod watch;
 pub mod workspace;
+pub mod workspaces;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, Focusable, FontWeight, Hsla, IntoElement,

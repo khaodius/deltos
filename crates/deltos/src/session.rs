@@ -144,7 +144,12 @@ pub fn init(
 /// Each restored connection becomes active as it opens; once `active` is open it is
 /// made active again whenever another restored one opens after it, until none is left
 /// connecting.
-fn keep_active(state: &Entity<AppState>, ids: Vec<String>, active: String, cx: &mut App) {
+pub(crate) fn keep_active(
+    state: &Entity<AppState>,
+    ids: Vec<String>,
+    active: String,
+    cx: &mut App,
+) {
     let done = Rc::new(Cell::new(false));
     cx.subscribe(state, move |state, event, cx| {
         if done.get() || !matches!(event, StateEvent::Sessions) {

@@ -37,9 +37,42 @@ pub enum PanelKind {
     /// between them. Where it looks is kept in [`crate::GraphMemory`], not here, so it
     /// survives the panel being closed.
     Graph,
+    /// One read statement run again on an interval, with its first value drawn as a
+    /// sparkline. The samples are kept only while the app runs.
+    Watch {
+        #[serde(default)]
+        connection: Option<String>,
+        #[serde(default)]
+        statement: String,
+        /// Seconds between runs; see [`WATCH_INTERVALS`].
+        #[serde(default = "default_watch_interval")]
+        interval: u32,
+    },
+    /// A server's sessions, lock waits and long-running statements, refreshed on an
+    /// interval, with a way to stop them. One per connection.
+    Monitor {
+        #[serde(default)]
+        connection: String,
+    },
     /// Two schemas, or the rows of two tables, compared, with the script that makes the
     /// target match the source. What it compares is not kept across restarts.
     Compare,
+}
+
+/// The intervals a watch can run on, in seconds.
+pub const WATCH_INTERVALS: [u32; 7] = [1, 2, 5, 15, 30, 60, 300];
+
+fn default_watch_interval() -> u32 {
+    5
+}
+
+/// `secs` as the nearest interval a watch offers.
+pub fn watch_interval(secs: u32) -> u32 {
+    WATCH_INTERVALS
+        .iter()
+        .copied()
+        .min_by_key(|i| i.abs_diff(secs))
+        .unwrap_or(5)
 }
 
 impl PanelKind {
@@ -147,7 +180,7 @@ impl SavedLayout {
         PanelId(
             self.panels
                 .iter()
-                .map(|p| p.id.0 + 1)
+                .map(|p| p.id.0.saturating_add(1))
                 .max()
                 .unwrap_or(1)
                 .max(16),
@@ -175,6 +208,11 @@ impl SavedLayout {
             true
         });
         self.dock.retain(|id| seen_ids.contains(&id));
+        for p in &mut self.panels {
+            if let PanelKind::Watch { interval, .. } = &mut p.kind {
+                *interval = watch_interval(*interval);
+            }
+        }
         if self.panels.is_empty() {
             let main_window = self.main_window;
             *self = Self::default();
@@ -250,6 +288,35 @@ mod tests {
         assert_eq!(toml::from_str::<SavedPanel>(&text).unwrap(), p);
         assert!(PanelKind::Tasks.is_singleton());
         assert!(!PanelKind::Tasks.is_document());
+    }
+
+    #[test]
+    fn watches_and_monitors_are_documents_that_round_trip() {
+        for kind in [
+            PanelKind::Watch {
+                connection: Some("prod".into()),
+                statement: "SELECT count(*) FROM jobs".into(),
+                interval: 15,
+            },
+            PanelKind::Monitor {
+                connection: "prod".into(),
+            },
+        ] {
+            let p = SavedPanel {
+                id: PanelId(32),
+                kind,
+            };
+            let text = toml::to_string(&p).unwrap();
+            assert_eq!(toml::from_str::<SavedPanel>(&text).unwrap(), p);
+            assert!(p.kind.is_document());
+            assert!(!p.kind.is_singleton());
+        }
+        // A watch with no interval, or a strange one, gets one the panel offers.
+        let p: SavedPanel = toml::from_str("id = 33\ntype = \"watch\"\n").unwrap();
+        assert!(matches!(p.kind, PanelKind::Watch { interval: 5, .. }));
+        assert_eq!(watch_interval(0), 1);
+        assert_eq!(watch_interval(40), 30);
+        assert_eq!(watch_interval(100_000), 300);
     }
 
     #[test]
