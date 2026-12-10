@@ -1263,13 +1263,14 @@ fn position_key(p: &Position) -> Vec<(String, Value)> {
     out
 }
 
-/// Where to start in a re-read batch: after the page's last key when it is still there,
-/// else after as many keys as the page used.
+/// Where to start in a re-read batch, whose keys are sorted: after the page's last key,
+/// by order, so a batch that comes back in another order or with keys added or gone
+/// still resumes at the right place. Without a key, after as many keys as the page used.
 fn resume_at(keys: &[Vec<u8>], p: &Position) -> usize {
-    p.key
-        .as_ref()
-        .and_then(|k| keys.iter().position(|x| x == k))
-        .map_or(p.used.min(keys.len()), |i| i + 1)
+    match &p.key {
+        Some(last) => keys.partition_point(|k| k <= last),
+        None => p.used.min(keys.len()),
+    }
 }
 
 async fn browse(
@@ -1297,7 +1298,7 @@ async fn browse(
     let mut scans = 0;
     loop {
         let batch_cursor = cursor;
-        let (next, keys): (u64, Vec<Vec<u8>>) = rd::cmd("SCAN")
+        let (next, mut keys): (u64, Vec<Vec<u8>>) = rd::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
             .arg(pattern)
@@ -1306,6 +1307,11 @@ async fn browse(
             .query_async(conn)
             .await
             .map_err(error)?;
+        // SCAN returns a cursor's keys in the order of the hash table, which changes
+        // while Redis resizes it, and may repeat a key. Sorted and without repeats, a
+        // batch read again for the next page lines up with the first reading.
+        keys.sort_unstable();
+        keys.dedup();
         scans += 1;
         let start = match &resume {
             Some(p) if scans == 1 => resume_at(&keys, p),
