@@ -1,9 +1,7 @@
 # Plugins
 
 A plugin is a WebAssembly module and a `plugin.toml` in a folder of its own. It adds a
-panel, or a database driver. Driver plugins can be installed and turned on, but this
-version does not offer their connections yet; the interface below is fixed so they can be
-written now. Plugins run in a sandbox inside the app: they get a fixed
+panel, or a database driver. Plugins run in a sandbox inside the app: they get a fixed
 amount of memory and work per call, they cannot read files, and they reach the network
 or your data only through what their manifest asks for and you allow.
 
@@ -122,6 +120,14 @@ The answer is a view: a tree of nodes the app draws in its own style.
 Views are cut to 5,000 nodes, 32 levels, 1,000 table rows and 10,000 characters per text.
 
 ### Drivers
+
+A driver plugin that is on shows as a database type in the connection form, under its
+`label`, with its `default_port` as the port's placeholder. Its connections open, browse
+and run queries like a built-in driver's. Turning the plugin off closes them; they stay
+saved, and their form shows the plugin as off until it is on again. Plugin connections
+have no SSH tunnel, since the plugin reaches only the servers its manifest names. A
+password kept for a connection is not sent to a different driver: pointing a saved
+connection at another plugin asks for it again.
 
 Each connection gets its own instance. The app sends:
 
