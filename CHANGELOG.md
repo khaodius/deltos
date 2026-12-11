@@ -4,8 +4,34 @@ Packages for every version are attached to its
 [release](https://github.com/khaodius/deltos/releases), with SHA-256 checksums and a signed
 update manifest.
 
-## Unreleased
+## 0.3.5 - 2026-12-11
 
+- **More databases.** DuckDB, Redis (with Valkey, KeyDB and Dragonfly), Cassandra,
+  ScyllaDB and ClickHouse are in the connection form. DuckDB opens a `.duckdb` file, an
+  in-memory session, or CSV, TSV, Parquet and JSON files, one file or a folder of them,
+  each as a view. Redis lists keys page by page with `SCAN`, so a database of any size opens
+  without blocking the server, and string values, TTLs and key names edit in place.
+  Cassandra and ScyllaDB tables page with the server's paging state and edit by the whole
+  primary key. ClickHouse streams results over HTTP, keeps every digit of 64-bit numbers,
+  and Stop kills the running statements.
+- **Queries across databases.** In a DuckDB query, `deltos('connection', 'statement')` runs
+  a read-only statement on any saved connection and joins its rows with DuckDB tables, data
+  files and other connections.
+- **Compare schemas and table data.** The Compare panel compares two schemas, live or from
+  a saved snapshot, and writes the migration that makes the target match the source, in an
+  order that runs. It also compares two tables row by row on any table size and writes the
+  `INSERT`, `UPDATE` and `DELETE` script, or MongoDB operations, that syncs them. Open it
+  from the command palette or from a schema or table in the sidebar.
+- **Saved workspaces.** Save the whole session by name: tabs, query text, watches,
+  monitors, every panel window with its place on screen, and the connections to open.
+  Opening a workspace never closes a table with staged changes or a query tab with unsaved
+  text.
+- **Watch panel.** Re-runs one read statement every 1 second to 5 minutes and shows the
+  value in large type with a sparkline of the last 240 values. It runs on a read-only
+  connection of its own.
+- **Server monitor.** Sessions, lock waits with the session that holds the lock, and
+  long-running statements for PostgreSQL, MySQL, MariaDB and MongoDB, with Cancel statement
+  and End session on each row. Stopping always asks first.
 - **Safe mode per connection.** A connection's form has Safe mode: By tag (on for Staging
   and Production, as before), On or Off. A window that shows a connection in safe mode,
   the main one or a torn-off panel, gets a border in the tag's color. In safe mode `ALTER`
