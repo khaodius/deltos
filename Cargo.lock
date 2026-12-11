@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "deltos"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -1940,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-assist"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "deltos-data",
  "reqwest",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-data"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "futures",
  "serde",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-diff"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "deltos-data",
  "deltos-drivers",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-dock"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-drivers"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "bson",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-graph"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "deltos-data",
  "serde",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-grid"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "deltos-data",
  "futures",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-plugins"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "base64 0.22.1",
  "deltos-data",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-settings"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-ssh"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "data-encoding",
  "deltos-data",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "deltos-updater"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
