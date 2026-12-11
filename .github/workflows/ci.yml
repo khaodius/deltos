@@ -32,9 +32,9 @@ permissions:
 #   restore main's and leave the cache budget alone.
 # - System libraries: cache-apt-pkgs keeps the .deb files instead of running apt each time.
 # - Changes to documentation alone run nothing.
-# Pull requests run the Linux checks, plus the driver tests when the data layer changed; pushes
-# to main and manual runs also check Windows, the minimum Rust version and the release builds,
-# whose cache the release workflow then reuses.
+# Pull requests run the Linux checks, the plugin tests on Windows, plus the driver tests when
+# the data layer changed; pushes to main and manual runs also check Windows, the minimum Rust
+# version and the release builds, whose cache the release workflow then reuses.
 
 env:
   CARGO_TERM_COLOR: always
@@ -75,6 +75,25 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  # The plugin sandbox runs a WebAssembly interpreter whose code differs by platform, so its
+  # tests run on Windows for pull requests too. The crate builds in a few minutes.
+  plugins-windows:
+    name: Plugins (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugins
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Test
+        run: cargo test -p deltos-plugins --locked -- --test-threads=1 --nocapture
 
   msrv:
     name: Minimum Rust version
