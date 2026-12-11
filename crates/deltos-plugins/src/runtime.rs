@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value as Json, json};
 use wasmi::{
-    Caller, Config, Engine, Extern, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
     TypedFunc,
 };
 
@@ -78,6 +78,9 @@ struct State {
     /// Set from outside to refuse every later host call.
     stop: Arc<AtomicBool>,
     logs: u32,
+    /// The plugin's exported memory, kept here once it is instantiated so that host calls
+    /// need no export lookup through the caller, which faults on Windows in some builds.
+    memory: Option<Memory>,
 }
 
 impl State {
@@ -125,10 +128,10 @@ fn trap(message: impl Into<String>) -> wasmi::Error {
 }
 
 fn memory_of(caller: &Caller<'_, State>) -> Result<Memory, wasmi::Error> {
-    match caller.get_export("memory") {
-        Some(Extern::Memory(m)) => Ok(m),
-        _ => Err(trap("the plugin exports no memory")),
-    }
+    caller
+        .data()
+        .memory
+        .ok_or_else(|| trap("the plugin's memory is not ready"))
 }
 
 fn read_bytes(caller: &Caller<'_, State>, ptr: i32, len: i32) -> Result<Vec<u8>, wasmi::Error> {
@@ -181,6 +184,7 @@ impl Sandbox {
                 deadline: std::time::Instant::now() + CALL_DEADLINE,
                 stop,
                 logs: 0,
+                memory: None,
             },
         );
         store.limiter(|s| &mut s.limits);
@@ -273,6 +277,7 @@ impl Sandbox {
         let memory = instance
             .get_memory(&store, "memory")
             .ok_or_else(|| Error::Module("the module exports no memory".into()))?;
+        store.data_mut().memory = Some(memory);
         let alloc = instance
             .get_typed_func::<i32, i32>(&store, "deltos_alloc")
             .map_err(|_| Error::Module("the module exports no deltos_alloc".into()))?;
